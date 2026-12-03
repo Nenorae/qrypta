@@ -3,7 +3,7 @@
 **Baseline Audit:** `docs/AUDIT_TEMUAN_KESALAHAN_DAN_FALLBACK_PALSU.md`  
 **Master Plan:** `docs/RENCANA_KERJA_ELIMINASI_FALLBACK_PALSU.md`  
 **Branch Kerja:** `fix/real-behavior`  
-**Terakhir Diperbarui:** 21 November 2026  
+**Terakhir Diperbarui:** 3 Desember 2026 (Meliputi Eksekusi Lanjutan Verifikasi Chip Paspor `EF.DG2` & `PACE-GM` Fase 1–6)  
 
 ---
 
@@ -22,7 +22,8 @@
 | **Phase 7** | **Merchant Handshake Dua Arah Nyata (WebSocket/SSE + Push)** | **7-9 h** | **✅ Selesai** | **F-15, F-15b tuntas: RealtimeChannelService (WS+HTTP sync), PushNotificationService, Dynamic QR canonical secp256k1 signature, eliminasi triggerMerchantSimulation dari UI & logic, CLI tools/merchant_sim.** |
 | **Phase 8** | **Pembacaan Chip e-Passport NFC & Passive Authentication (PA)** | **10-15 h** | **✅ Selesai** | **F-17 tuntas: ISO 14443-4 IsoDep NFC reader, ICAO Doc 9303 Part 11 BAC (Kseed/Kenc/Kmac, 3DES Retail MAC), APDU Secure Messaging, EF.COM/DG1/EF.SOD parser, Passive Authentication CMS SignedData verifier, Master List CSCA trust store, eliminasi timer simulasi & hardcoded DSC.** |
 | **Phase 9** | **Pelabelan Eksplisit Simulasi Liveness Wajah** | **1 h** | **✅ Selesai** | **F-18 tuntas: lencana tetap SIMULASI/DEMO (Golden Rule R4), eliminasi skor palsu Genuine match, pencatatan liveness: {mode: SIMULATED, verified: false} di model & audit, guard CI Rule 13.** |
-| Phase 10 | Pengujian Lapangan Lintas Level (L1-L4) & Reality Gate Final | +4 h | ✅ Selesai | 36 test lintas fase lulus, reality guard 13/13 hijau, 241 total test lulus, lembar L4 siap, oracle verify_tx.sh & check_apk_release.sh diimplementasikan. |
+| Phase 10 | Pengujian Lapangan Lintas Level (L1-L4) & Reality Gate Final | +4 h | ✅ Selesai (L0/L1) | 36 test lintas fase lulus, reality guard 13/13 hijau, 241 total test lulus, lembar L4 siap, oracle verify_tx.sh & check_apk_release.sh diimplementasikan. |
+| **DG2 Fase 1–6** | **Pembacaan Foto Chip `EF.DG2`, Dekoder JP2, PA CSCA Drop-In, Vault AES-256-GCM, `PACE-GM`, & Gate L0/L1/APK** | **3 Des 2026** | **✅ Selesai (L0/L1/APK) · ⏭️ L4 Pending Hardware** | **`ApduService` hardening + `Dg2Parser` + OpenJPEG JP2 + X.509 RSA/ECDSA real + `CscaTrustStore` + `PassportPhotoStorageService` AES-256-GCM + `PaceCrypto`/`PaceService` + `check_apk_release.sh` Check 6; 290/290 test lulus; L4 menunggu HP ber-NFC & e-Paspor RI fisik.** |
 
 ---
 
@@ -259,17 +260,13 @@
   - **Section 6 — AppFailure Taxonomy (L1):** 2 test yang memverifikasi 10 tipe kegagalan berbeda dan pesan bermakna.
   - **Section 7 — Documentation & Artifact Integrity (L0):** 6 test yang memverifikasi keberadaan PROGRESS.md, 10 laporan fase, reality_guard.sh 13 aturan, docker-compose.staging.yml, seed_staging.sh, dan seluruh test fixtures.
   - **Section 8 — Anti-Regression Guards (L0/L1):** 4 test yang memverifikasi analysis_options.yaml, .gitignore, eliminasi MobileScanner dari MRZ scanner, dan `demoJamesWilson` hanya di test/fixtures.
-  - Total: **36/36 test baru lulus 100%**.
-- **Evaluasi Reality Gate Final (`docs/work/REALITY_GATE_STATUS.md` — §7):** Mengeksekusi seluruh 18 kriteria Reality Gate. Hasil: 14 LULUS, 4 PENDING (memerlukan staging stack aktif dan perangkat fisik). Keputusan: **Kode GO untuk staging, Produksi NO-GO sampai L4 hardware test lulus.**
-- **Verifikasi Total Test Suite:** Seluruh 241 test (Phase 0-10 + milestone) lulus 100% tanpa regresi.
-- **Verifikasi Reality Guard CI:** `bash tools/reality_guard.sh` → **HIJAU 100% (13/13 aturan lolos)**.
-- **Verifikasi Analisis Statik:** `flutter analyze lib/` → 0 error Dart.
-- **Klasifikasi Test Per Level (F-16):**
-  | Level | Nama | Jumlah Test | Otomatis? | Catatan |
-  | :--- | :--- | :--- | :--- | :--- |
-  | L0 | Statis (guard, lint, grep) | ~25 | Ya (CI) | reality_guard.sh + Phase 10 grep tests |
-  | L1 | Unit (algoritma, model, state) | ~180 | Ya (CI) | check digit MRZ, TLV/CRC, state machine, formatters, coercion |
-  | L2 | Integrasi nyata (mock server) | ~20 | Partial | MerchantResolver, consent submit, health check |
-  | L3 | Chaos / ketahanan | ~6 | Partial | Backoff, disconnect, timeout |
-  | L4 | E2E perangkat fisik | 18 skenario | Manual | Lembar L4 siap, memerlukan hardware |
+  - Total: 36/36 test baru lulus 100%, total suite saat Phase 10 = 241/241 lulus.
 - **Status Akhir Phase 10:** Selesai 100% (komponen perangkat lunak). Deliverable: 36 test baru, 3 skrip tooling, 1 lembar L4, 1 Reality Gate evaluation. Hardware test memerlukan deployment staging aktif.
+
+### 3 Desember 2026 - DG2 Fase 1–6 Execution (`RENCANA_KERJA_VERIFIKASI_CHIP_PASPOR_DG2.md`)
+- **Fase 1 (APDU & `EF.DG2` Reader):** Hardening `ApduService` untuk pembacaan file besar (`0x81`/`0x82`/`0x83`), `6282` EOF, `6Cxx`, backoff `6700`, dan dukungan odd-INS `0xB1` + `DO'54`; laporan: `docs/work/DG2_FASE_1_APDU_READER_REPORT.md`.
+- **Fase 2 (`Dg2Parser` & Dekoder JP2):** Parser ISO 19794-5 BER-TLV (`5F2E`/`7F2E`/`7F60`), dekoder JPEG & JPEG 2000 (`.jp2`/`.j2k` via OpenJPEG Android bridge `MethodChannelJpeg2000Decoder` + validasi ulang `dart:ui`), tanpa menyentuh jaringan (`R9`); laporan: `docs/work/DG2_FASE_2_PARSER_DECODER_REPORT.md`.
+- **Fase 3 (PA Kriptografi Nyata & Drop-In CSCA):** Verifikasi tanda tangan kriptografis RSA PKCS#1 v1.5, RSASSA-PSS, dan ECDSA Brainpool nyata pada `EF.SOD` + `CscaTrustStore` drop-in (`assets/certs/csca/` `.der`/`.pem` publik, menolak `PRIVATE KEY`) + status jujur `UNVERIFIED_NO_TRUST_ANCHOR`; laporan: `docs/work/DG2_FASE_3_PA_CSCA_REPORT.md`.
+- **Fase 4 (Vault Foto Terenkripsi AES-256-GCM & UI):** `PassportPhotoStorageService` AES-256-GCM lokal (`vault/passport_profile.enc`), render foto `DG2` di `PassiveAuthStepView`, `PkiSecurityModal`, `LivenessStepView` (lencana `SIMULASI / DEMO` tetap ada), `BtidCardWidget`, `TabHome`, `TabId`, dan `TabProfile` + eliminasi sisa hardcode UK + sanitasi `usesCleartextTraffic` di `AndroidManifest.xml` utama; laporan: `docs/work/DG2_FASE_4_PHOTO_VAULT_UI_REPORT.md`.
+- **Fase 5 (`PACE-ECDH-GM-AES-CBC-CMAC`):** `PaceInfo` BER-TLV parser (`SecurityInfos`), `PaceCrypto` (MRZ SHA-1, KDF, RFC 4493 AES-CMAC murni, kurva `parameterId` `8..18`, Generic Mapping), `PaceService` (`MSE:Set AT` + `GENERAL AUTHENTICATE` Step 1–4), dan AES-128/192/256 Secure Messaging dengan fallback otomatis dari BAC `6982`; laporan: `docs/work/DG2_FASE_5_PACE_GM_REPORT.md`.
+- **Fase 6 (Verifikasi Berjenjang L0/L1/APK & Gerbang L4 Jujur):** Pembaruan `tools/check_apk_release.sh` (wajib izin `NFC` + Check 6 membedakan blok `PRIVATE KEY` vs sertifikat publik CSCA), pembaruan `L4_E2E_TEST_SHEET.md` (`E18`–`E18d`), `PROGRESS.md`, dan `REALITY_GATE_STATUS.md`, build APK rilis staging + lolos `check_apk_release.sh`, regresi **290/290 test lulus**, `reality_guard.sh` **13/13 HIJAU**, dan pencatatan jujur status **L4 TERBLOKIR HARDWARE**; laporan: `docs/work/DG2_FASE_6_VERIFICATION_GATE_REPORT.md`.

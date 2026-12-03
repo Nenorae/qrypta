@@ -66,7 +66,7 @@ fi
 if [ -n "$AAPT_BIN" ]; then
   PERMISSIONS=$("$AAPT_BIN" dump permissions "$APK_PATH" 2>/dev/null || true)
   
-  for PERM in "android.permission.INTERNET" "android.permission.CAMERA"; do
+  for PERM in "android.permission.INTERNET" "android.permission.CAMERA" "android.permission.NFC"; do
     if echo "$PERMISSIONS" | grep -q "$PERM"; then
       echo "   ✅ [PASS] Izin $PERM dideklarasikan."
     else
@@ -74,13 +74,6 @@ if [ -n "$AAPT_BIN" ]; then
       FAILURES=$((FAILURES + 1))
     fi
   done
-  
-  # NFC opsional tapi diinformasikan
-  if echo "$PERMISSIONS" | grep -q "android.permission.NFC"; then
-    echo "   ✅ [INFO] Izin NFC dideklarasikan."
-  else
-    echo "   ⚠️  [WARN] Izin NFC belum dideklarasikan (diperlukan Phase 8)."
-  fi
 else
   echo "   ⚠️  [SKIP] aapt tidak ditemukan — periksa izin secara manual."
 fi
@@ -110,17 +103,27 @@ for PATTERN in "${FORBIDDEN_PATTERNS[@]}"; do
   fi
 done
 
-# 6. Cek secret/private key exposure (basic heuristic)
+# 6. Cek secret/private key exposure (izinkan sertifikat publik X.509 di assets/certs/csca/)
 echo ""
-echo "6. Memeriksa potensi kebocoran secret/key..."
-SECRET_PATTERNS=("PRIVATE_KEY" "private_key" "-----BEGIN" "secret_key" "api_secret")
+echo "6. Memeriksa potensi kebocoran secret/private key di assets..."
+PEM_PRIV_HIT=$(unzip -p "$APK_PATH" 'assets/*' 2>/dev/null | strings | grep -E -- "-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----" || true)
+if [ -n "$PEM_PRIV_HIT" ]; then
+  echo "   ❌ [FAIL] Private key PEM ditemukan di assets APK!"
+  echo "   $PEM_PRIV_HIT" | head -5
+  FAILURES=$((FAILURES + 1))
+else
+  echo "   ✅ [PASS] Tidak ada blok PEM PRIVATE KEY di assets (sertifikat publik CSCA tetap diizinkan)."
+fi
+
+SECRET_PATTERNS=("PRIVATE_KEY" "private_key" "secret_key" "api_secret")
 for PATTERN in "${SECRET_PATTERNS[@]}"; do
   HIT=$(unzip -p "$APK_PATH" 'assets/*' 2>/dev/null | strings | grep -F -- "$PATTERN" || true)
   if [ -n "$HIT" ]; then
-    echo "   ⚠️  [WARN] Potensi secret '$PATTERN' ditemukan di assets!"
+    echo "   ❌ [FAIL] Potensi secret '$PATTERN' ditemukan di assets!"
+    FAILURES=$((FAILURES + 1))
   fi
 done
-echo "   ✅ [INFO] Pemeriksaan secret dasar selesai."
+echo "   ✅ [PASS] Pemeriksaan kebocoran secret/private key assets selesai."
 
 # Ringkasan
 echo ""

@@ -1,7 +1,7 @@
 # LEMBAR UJI E2E PERANGKAT FISIK (L4) — QRYPTA & BALI TOURIST ID
-**Sesuai spesifikasi:** `RENCANA_KERJA_ELIMINASI_FALLBACK_PALSU.md` §6.7  
-**Dihasilkan oleh:** Phase 10  
-**Versi Template:** 1.0  
+**Sesuai spesifikasi:** `RENCANA_KERJA_ELIMINASI_FALLBACK_PALSU.md` §6.7 & `RENCANA_KERJA_VERIFIKASI_CHIP_PASPOR_DG2.md` §6.3  
+**Diperbarui oleh:** Phase 10 / DG2 Fase 6  
+**Versi Template:** 1.1  
 
 ---
 
@@ -36,7 +36,10 @@
 | **E15** | Cabut akses saat server mati | 1. Matikan ezsign-core. 2. Cabut akses. | Banner "Pencabutan belum terkirim, merchant mungkin masih memiliki akses" (oranye). Outbox mencatat entry `pending_sync`. 3. Hidupkan ezsign-core. 4. Outbox mengirim ulang otomatis. | DB server setelah pulih: revocation tersimpan. | ⬜ | | | | |
 | **E16** | App di-background, merchant scan | 1. Turis minimize app (bukan kill). 2. Merchant scan QR dinamis yang masih valid. | Notifikasi push muncul, membuka layar consent saat di-tap. | Log FCM/server. | ⬜ | | | | |
 | **E17** | Liveness wajah (simulasi) | 1. Navigasi ke step liveness di alur verifikasi. | Lencana "SIMULASI / DEMO" terlihat jelas; kredensial mencatat `liveness: {mode: SIMULATED, verified: false}`. | Inspect payload BTID credential. | ⬜ | | | | |
-| **E18** | NFC paspor-e (jika Phase 8 aktif) | 1. Navigasi ke step NFC. 2. Tempelkan paspor elektronik fisik. | Data DG1 cocok MRZ, Passive Authentication valid (atau `UNVERIFIED_NO_TRUST_ANCHOR` jika negara tidak di trust store). | Log PA detail, fixture. | ⬜ | | | | |
+| **E18** | NFC e-Paspor RI fisik: baca `EF.DG2` (foto wajah), PA & persistensi profil (*kill app*) | 1. Pindai MRZ e-Paspor RI di `MrzScannerScreen`. 2. Tempelkan paspor ke NFC HP Android (maks. ≤ 8 detik). 3. Lanjutkan onboarding hingga dashboard, *force-kill* aplikasi, lalu buka ulang. | Alur berjalan berurutan (`BAC` atau `PACE-GM` bila `6982`) → `EF.COM` → `DG1` → `DG2` (progres KB) → `EF.SOD` → PA. Layar `PassiveAuthStepView` menampilkan foto wajah **identik** buku paspor, badge format (`JPEG` / `JPEG 2000 -> PNG`), `DG1 Hash ✅`, `DG2 Hash ✅`. Setelah *kill app* dan buka ulang, foto profil lokal terenkripsi tetap tampil di `TabHome` mini card, `TabId` (`BtidCardWidget`), dan `TabProfile` (bendera 🇮🇩). | Log detail `PassiveAuthStepView` & `PkiSecurityModal` (DSC Subject RI nyata, `UNVERIFIED · NO TRUST ANCHOR` bila belum ada CSCA atau `VALIDATED · GENUINE` bila CSCA RI tersedia), serta cek visual foto cetak paspor vs layar & payload jaringan tidak memuat byte foto `DG2` (R9). | ⬜ | | | | |
+| **E18b** | NFC negatif: salah 1 digit MRZ (uji anti-fake BAC/PACE) | 1. Gunakan Input Manual MRZ dan ubah 1 digit DOB/Expiry. 2. Tempelkan e-Paspor RI fisik. | Wajib gagal `NfcBacFailed`; proses berhenti di tahap autentikasi; tidak ada foto/biodata tampil. | Log error bertipe `NfcBacFailed`; tidak ada file vault foto dibuat. | ⬜ | | | | |
+| **E18c** | NFC negatif: salah buku paspor (anti-swap/clone) | 1. Pindai MRZ Paspor A. 2. Tempelkan fisik Paspor B ke antena NFC. | Wajib ditolak (`NfcBacFailed` atau `NfcDataMismatch`); foto Paspor B tidak pernah tampil/tersimpan sebagai Paspor A. | Log `NfcBacFailed`/`NfcDataMismatch`; `TabProfile`/`TabId` kosong dari foto Paspor B. | ⬜ | | | | |
+| **E18d** | NFC negatif: paspor dijauhkan tengah baca `DG2` (~40%) | 1. Pindai MRZ valid. 2. Angkat HP saat progres membaca `EF.DG2` berjalan sekitar 40%. | Wajib melempar `NfcTagLost` disertai tombol `Try Scanning Again`; potongan korup `DG2` tidak pernah dianggap sukses atau disimpan ke vault. | Log `NfcTagLost`; tidak ada gambar korup di `PassiveAuthStepView` maupun vault lokal. | ⬜ | | | | |
 
 ---
 
@@ -45,5 +48,6 @@
 1. **Status legend:** `⬜ Belum` / `✅ Lulus` / `❌ Gagal` / `⏭️ Dilewati (alasan)`
 2. Setiap "Gagal" wajib dilaporkan dengan detail: langkah mana, apa yang terjadi vs diharapkan, screenshot/rekaman.
 3. E7 dan E15 (skenario server mati) adalah **pengujian paling kritis** — satu pun status sukses palsu = gagal total.
-4. Seluruh tes E1-E18 harus dijalankan pada **minimal 2 perangkat berbeda** sebelum rilis.
-5. Lembar ini diisi ulang setiap siklus rilis.
+4. Seluruh tes E1–E18d harus dijalankan pada **minimal 2 perangkat berbeda** + minimal **2 buku e-Paspor RI fisik** sebelum rilis produksi.
+5. **Status Terkini (3 Desember 2026 — DG2 Fase 6):** Seluruh baris `E1–E18d` berstatus `⬜ Belum` (**TERBLOKIR HARDWARE**) karena lingkungan eksekusi adalah server Linux headless tanpa HP Android ber-NFC, tanpa e-Paspor RI fisik, dan tanpa staging stack aktif.
+6. Lembar ini diisi ulang setiap siklus rilis.
