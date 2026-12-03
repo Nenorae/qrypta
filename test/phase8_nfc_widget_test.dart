@@ -319,6 +319,55 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('L1: PkiSecurityModal displays honest N/A (EF.COM skipped) and read DGs when efComParsed is false', (tester) async {
+      final dg1 = NfcTestFixtures.createDg1Binary();
+      final dg2 = NfcTestFixtures.createSyntheticDg2Binary(imagePayloadSize: 512);
+      final sod = NfcTestFixtures.createSodBinary(dg1Bytes: dg1, dg2Bytes: dg2, countryCode: 'IDN');
+
+      final chipData = PassportChipData(
+        ldsVersion: 'N/A',
+        dataGroupsPresent: [1, 2],
+        efComParsed: false,
+        rawDg1: dg1,
+        rawDg2: dg2,
+        rawEfSod: sod,
+        chipMrz: testMrz,
+        passiveAuth: const PassiveAuthResult(
+          isValid: true,
+          status: PassiveAuthStatus.unverifiedNoTrustAnchor,
+          reasons: ['Root CSCA for IDN not in local trust store'],
+          issuingCountry: 'IDN',
+          dscSubject: 'C=ID, CN=DS01',
+          dscIssuer: 'C=ID, CN=CSCA01',
+          dscSerial: '998877',
+          hashAlgorithm: 'SHA-256',
+          signatureAlgorithm: 'RSA-SHA256',
+          dgHashesMatched: {1: true, 2: true},
+        ),
+        readDurationMs: 750,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            backgroundColor: const Color(0xFF0A0F1D),
+            body: PkiSecurityModal(
+              passiveAuthResult: chipData.passiveAuth,
+              mrzResult: testMrz,
+              chipData: chipData,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('LDS Version'), findsOneWidget);
+      expect(find.text('N/A (EF.COM skipped)'), findsOneWidget);
+      expect(find.text('Data Groups Present'), findsOneWidget);
+      expect(find.text('DG1, DG2'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('L1: PassiveAuthStepView displays honest diagnostic card on faceDecodeError & UNVERIFIED_NO_TRUST_ANCHOR', (tester) async {
       final dg1 = NfcTestFixtures.createDg1Binary();
       final dg2 = NfcTestFixtures.createSyntheticDg2Binary(

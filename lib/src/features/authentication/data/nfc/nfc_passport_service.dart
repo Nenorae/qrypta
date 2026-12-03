@@ -81,14 +81,13 @@ class NfcPassportService {
       onProgress: onProgress,
     );
 
-    // 4. Membaca EF.COM (File ID 011E)
+    // 4. Membaca EF.COM (File ID 011E) secara opsional (informasional; kegagalan baca/parse tidak menghentikan DG1/DG2)
     onProgress?.call(NfcReadStage.readingEfCom, 'Reading elementary file directory (EF.COM)...');
-    final efComBytes = await ApduService.readFullElementaryFile(
-      transceiver,
-      ApduService.fileIdEfCom,
-      sessionKeys,
+    final parsedEfCom = await _tryReadOptionalEfCom(
+      transceiver: transceiver,
+      sessionKeys: sessionKeys,
+      onProgress: onProgress,
     );
-    final parsedEfCom = parseEfCom(efComBytes);
 
     // 5. Membaca DG1 (File ID 0101) - Data MRZ Chip
     onProgress?.call(NfcReadStage.readingDg1, 'Reading passport data (DG1: MRZ)...');
@@ -102,12 +101,7 @@ class NfcPassportService {
     // 6. VALIDASI KRITIS (Phase 8.1 #3): Cocokkan DG1 Chip dengan MRZ OCR Kamera!
     checkMrzConsistency(cameraMrz: cameraMrz, chipMrz: chipMrz);
 
-    // 7. Membaca DG2 (File ID 0102) - Foto Wajah Biometrik Chip
-    if (!parsedEfCom.tagsPresent.contains(2)) {
-      throw const ValidationFailure(
-        'Direktori EF.COM chip paspor tidak mencantumkan Data Group 2 (foto wajah)',
-      );
-    }
+    // 7. Membaca DG2 (File ID 0102) - Foto Wajah Biometrik Chip (tidak diblokir oleh EF.COM)
     onProgress?.call(NfcReadStage.readingDg2, 'Reading passport portrait photo (DG2)...');
     final dg2Bytes = await ApduService.readFullElementaryFile(
       transceiver,
@@ -147,9 +141,14 @@ class NfcPassportService {
     stopwatch.stop();
     onProgress?.call(NfcReadStage.completed, 'Chip read and Passive Authentication completed!');
 
+    final List<int> resolvedDataGroups = parsedEfCom != null
+        ? <int>{...parsedEfCom.tagsPresent, 1, 2}.toList()
+        : <int>[1, 2];
+
     return PassportChipData(
-      ldsVersion: parsedEfCom.ldsVersion,
-      dataGroupsPresent: parsedEfCom.tagsPresent,
+      ldsVersion: parsedEfCom?.ldsVersion ?? 'N/A',
+      dataGroupsPresent: resolvedDataGroups,
+      efComParsed: parsedEfCom != null,
       rawDg1: dg1Bytes,
       rawDg2: dg2Bytes,
       rawEfSod: efSodBytes,
@@ -391,7 +390,61 @@ class NfcPassportService {
     }
   }
 
-  /// Mem-parsing raw EF.COM (Tag 60) secara ketat menjadi versi LDS dan daftar Data Group (tanpa silent fallback).
+  /// Membaca dan mem-parsing EF.COM secara opsional.
+  /// Error koneksi/autentikasi/SM fatal tetap dilempar ulang, sedangkan error format atau
+  /// ketiadaan EF.COM dilewati agar pembacaan DG1, DG2, dan EF.SOD tetap dapat berjalan.
+  Future<({String ldsVersion, List<int> tagsPresent})?> _tryReadOptionalEfCom({
+    required IsoDepTransceiver transceiver,
+    required BacSessionKeys sessionKeys,
+    NfcProgressCallback? onProgress,
+  }) async {
+    try {
+      final efComBytes = await ApduService.readFullElementaryFile(
+        transceiver,
+        ApduService.fileIdEfCom,
+        sessionKeys,
+      );
+      return parseEfCom(efComBytes);
+    } on NfcTagLost {
+      rethrow;
+    } on RequestTimeout {
+      rethrow;
+    } on NfcBacFailed {
+      rethrow;
+    } on NfcApduException catch (e) {
+      if (_isFatalSecureMessagingError(e)) {
+        rethrow;
+      }
+      onProgress?.call(
+        NfcReadStage.readingEfCom,
+        'EF.COM unavailable or unreadable; continuing directly to DG1/DG2...',
+      );
+      return null;
+    } on ValidationFailure {
+      onProgress?.call(
+        NfcReadStage.readingEfCom,
+        'EF.COM format skipped; continuing directly to DG1/DG2...',
+      );
+      return null;
+    } on FormatException {
+      onProgress?.call(
+        NfcReadStage.readingEfCom,
+        'EF.COM format skipped; continuing directly to DG1/DG2...',
+      );
+      return null;
+    }
+  }
+
+  static bool _isFatalSecureMessagingError(NfcApduException e) {
+    if (e.sw1 == 0x69 && (e.sw2 == 0x82 || e.sw2 == 0x87 || e.sw2 == 0x88)) {
+      return true;
+    }
+    return e.message.contains('Verifikasi MAC') ||
+        e.message.contains('Padding Method 2');
+  }
+
+  /// Mem-parsing raw EF.COM (Tag 60) sesuai ICAO Doc 9303 Part 10:
+  /// Tag 5F01 (LDS Version), Tag 5F36 (Unicode Version, opsional), dan Tag 5C (Tag List Data Group).
   static ({String ldsVersion, List<int> tagsPresent}) parseEfCom(Uint8List bytes) {
     if (bytes.isEmpty) {
       throw const ValidationFailure('Byte EF.COM chip paspor kosong');
@@ -413,8 +466,19 @@ class NfcPassportService {
         throw const ValidationFailure('Struktur BER-TLV di dalam EF.COM korup atau terpotong');
       }
       if (tlv.tag == 0x5F01) {
-        version = utf8.decode(tlv.value, allowMalformed: false).trim();
+        try {
+          version = utf8.decode(tlv.value, allowMalformed: false).trim();
+        } on FormatException catch (e) {
+          throw ValidationFailure('Encoding versi LDS (Tag 5F01) EF.COM tidak valid: $e');
+        }
       } else if (tlv.tag == 0x5F36) {
+        // Tag 5F36 adalah Unicode Version Number (opsional, ICAO Doc 9303), bukan daftar Data Group.
+        try {
+          utf8.decode(tlv.value, allowMalformed: false);
+        } on FormatException catch (e) {
+          throw ValidationFailure('Encoding versi Unicode (Tag 5F36) EF.COM tidak valid: $e');
+        }
+      } else if (tlv.tag == 0x5C) {
         for (final rawTagByte in tlv.value) {
           final dgNum = _efComTagToDgNumber(rawTagByte);
           if (dgNum != null && !tags.contains(dgNum)) {
@@ -429,7 +493,7 @@ class NfcPassportService {
       throw const ValidationFailure('EF.COM chip paspor tidak memuat versi LDS (Tag 5F01)');
     }
     if (tags.isEmpty) {
-      throw const ValidationFailure('EF.COM chip paspor tidak memuat daftar Data Group (Tag 5F36)');
+      throw const ValidationFailure('EF.COM chip paspor tidak memuat daftar Data Group (Tag 5C)');
     }
 
     return (ldsVersion: version, tagsPresent: tags);

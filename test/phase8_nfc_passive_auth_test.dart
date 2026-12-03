@@ -740,15 +740,34 @@ void main() {
       );
     });
 
-    test('L1: parseEfCom supports ICAO tag bytes (61/75/6E), fixture indices, and rejects invalid EF.COM without fallback', () {
-      // Real ICAO tag bytes: 0x61 (DG1), 0x75 (DG2), 0x6E (DG14)
+    test('L1: parseEfCom parses ICAO Tag 5C (61/75/6E) alongside Tag 5F36 Unicode version and rejects missing Tag 5C', () {
+      // Real ICAO EF.COM: 5F01 (LDS Version), 5F36 (Unicode Version), 5C (Data Group Tag List)
       final icaoEfCom = NfcTestFixtures.createEfComBinary(
         version: '0108',
+        unicodeVersion: '040000',
         dataGroups: [0x61, 0x75, 0x6E],
       );
       final parsedIcao = NfcPassportService.parseEfCom(icaoEfCom);
       expect(parsedIcao.ldsVersion, equals('0108'));
       expect(parsedIcao.tagsPresent, equals([1, 2, 14]));
+
+      // EF.COM tanpa Tag 5C (hanya 5F01 + 5F36) ditolak oleh parseEfCom secara ketat
+      final missing5cEfCom = Uint8List.fromList([
+        0x60,
+        0x0F,
+        0x5F,
+        0x01,
+        0x04,
+        ...utf8.encode('0107'),
+        0x5F,
+        0x36,
+        0x06,
+        ...utf8.encode('040000'),
+      ]);
+      expect(
+        () => NfcPassportService.parseEfCom(missing5cEfCom),
+        throwsA(isA<ValidationFailure>()),
+      );
 
       // Invalid EF.COM (not Tag 0x60) throws ValidationFailure instead of silent fallback
       expect(
@@ -770,99 +789,139 @@ void main() {
       );
     });
 
-    test('L1 Negative: NfcPassportService rejects EF.COM missing DG2 entry', () async {
+    test('L1: NfcPassportService bypasses unparseable, missing (6A82), or DG2-omitting EF.COM and reads DG1, DG2 & EF.SOD', () async {
       final utopiaMrz = MrzParser.parse(
         NfcTestFixtures.utopiaMrzLine1,
         NfcTestFixtures.utopiaMrzLine2,
       );
-      final efComWithoutDg2 = NfcTestFixtures.createEfComBinary(dataGroups: [0x61, 0x6E]);
       final dg1 = NfcTestFixtures.createDg1Binary();
+      final dg2 = NfcTestFixtures.createSyntheticDg2Binary(imagePayloadSize: 1024);
+      final specimen = NfcTestFixtures.createSodSpecimen(dg1Bytes: dg1, dg2Bytes: dg2, countryCode: 'UTO');
+      final trustStore = CscaTrustStore()..loadFromDerBytes(specimen.cscaDerBytes);
+      final service = NfcPassportService(trustStore: trustStore);
 
-      final kseed = BacCrypto.deriveBacSeedFromMrz(
-        documentNumber: utopiaMrz.rawDocumentNumber + utopiaMrz.rawDocumentNumberCheckDigit,
-        birthDate: utopiaMrz.rawBirthDate + utopiaMrz.rawBirthDateCheckDigit,
-        expiryDate: utopiaMrz.rawExpiryDate + utopiaMrz.rawExpiryDateCheckDigit,
+      // 1. EF.COM valid tetapi tidak mencantumkan DG2 (hanya DG1 & DG14) -> DG2 tetap dibaca
+      final efComWithoutDg2 = NfcTestFixtures.createEfComBinary(dataGroups: [0x61, 0x6E]);
+      final chipFromIncompleteCom = await service.readPassport(
+        transceiver: _buildBacCardTransceiver(
+          mrz: utopiaMrz,
+          efCom: efComWithoutDg2,
+          dg1: dg1,
+          dg2: dg2,
+          sod: specimen.sodBytes,
+        ),
+        cameraMrz: utopiaMrz,
       );
-      final kenc = BacCrypto.deriveBacKey(kseed, 1);
-      final kmac = BacCrypto.deriveBacKey(kseed, 2);
-      final rndIcc = Uint8List.fromList([0x46, 0x08, 0xF9, 0x19, 0x88, 0x70, 0x22, 0x12]);
-      final kIcc = Uint8List.fromList(List.generate(16, (i) => (i + 0x21) & 0xFF));
-      BacSessionKeys? cardKeys;
-      Uint8List activeFile = efComWithoutDg2;
+      expect(chipFromIncompleteCom.efComParsed, isTrue);
+      expect(chipFromIncompleteCom.ldsVersion, equals('0107'));
+      expect(chipFromIncompleteCom.dataGroupsPresent, equals([1, 14, 2]));
+      expect(chipFromIncompleteCom.rawDg2, equals(dg2));
+      expect(chipFromIncompleteCom.passiveAuth.status, equals(PassiveAuthStatus.genuine));
 
-      Uint8List wrapSm(Uint8List? plainData, BacSessionKeys keys) {
-        BacCrypto.incrementSsc(keys.ssc);
-        Uint8List? do87;
-        if (plainData != null && plainData.isNotEmpty) {
-          final padLen = 8 - (plainData.length % 8);
-          final padded = Uint8List(plainData.length + padLen);
-          padded.setAll(0, plainData);
-          padded[plainData.length] = 0x80;
-          final enc = BacCrypto.des3CbcEncrypt(keys.ksEnc, Uint8List(8), padded);
-          do87 = ApduService.buildTlv(0x87, Uint8List.fromList([0x01, ...enc]));
-        }
-        final do99 = Uint8List.fromList([0x99, 0x02, 0x90, 0x00]);
-        final macInput = BytesBuilder()..add(keys.ssc);
-        if (do87 != null) macInput.add(do87);
-        macInput.add(do99);
-        final do8E = ApduService.buildTlv(0x8E, BacCrypto.retailMac(keys.ksMac, macInput.toBytes()));
-        return Uint8List.fromList([if (do87 != null) ...do87, ...do99, ...do8E, 0x90, 0x00]);
-      }
-
-      final transceiver = MemoryIsoDepTransceiver(
-        customHandler: (apdu) {
-          final hex = apdu.map((b) => b.toRadixString(16).padLeft(2, '0')).join('').toUpperCase();
-          if (hex == '00A4020C02011C') return Uint8List.fromList([0x6A, 0x82]);
-          if (hex == '00A4040C07A0000002471001') return Uint8List.fromList([0x90, 0x00]);
-          if (hex == '0084000008') return Uint8List.fromList([...rndIcc, 0x90, 0x00]);
-          if (apdu[1] == 0x82) {
-            final dec = BacCrypto.des3CbcDecrypt(kenc, Uint8List(8), apdu.sublist(5, 37));
-            final rndIfd = dec.sublist(0, 8);
-            final kIfd = dec.sublist(16, 32);
-            cardKeys = BacCrypto.computeSessionKeys(kIfd: kIfd, kIcc: kIcc, rndIcc: rndIcc, rndIfd: rndIfd);
-            final eIcc = BacCrypto.des3CbcEncrypt(kenc, Uint8List(8), Uint8List.fromList([...rndIcc, ...rndIfd, ...kIcc]));
-            final mIcc = BacCrypto.retailMac(kmac, eIcc);
-            return Uint8List.fromList([...eIcc, ...mIcc, 0x90, 0x00]);
-          }
-          final keys = cardKeys!;
-          BacCrypto.incrementSsc(keys.ssc);
-          final body = apdu.sublist(5, apdu.length - 1);
-          int idx = 0;
-          Uint8List? do87Data;
-          int le = 0;
-          while (idx < body.length) {
-            final tlv = ApduService.parseTlv(body, idx)!;
-            if (tlv.tag == 0x87) {
-              final dec = BacCrypto.des3CbcDecrypt(keys.ksEnc, Uint8List(8), tlv.value.sublist(1));
-              int pad = dec.length - 1;
-              while (pad >= 0 && dec[pad] == 0x00) {
-                pad--;
-              }
-              do87Data = dec.sublist(0, pad);
-            } else if (tlv.tag == 0x97) {
-              le = tlv.value[0];
-            }
-            idx += tlv.totalLength;
-          }
-          if (apdu[1] == 0xA4 && do87Data != null) {
-            final fidHex = do87Data.map((b) => b.toRadixString(16).padLeft(2, '0')).join('').toUpperCase();
-            if (fidHex == '011E') activeFile = efComWithoutDg2;
-            if (fidHex == '0101') activeFile = dg1;
-            return wrapSm(null, keys);
-          }
-          if (apdu[1] == 0xB0) {
-            final offset = (apdu[2] << 8) | apdu[3];
-            final end = offset + le > activeFile.length ? activeFile.length : offset + le;
-            return wrapSm(activeFile.sublist(offset, end), keys);
-          }
-          return wrapSm(null, keys);
-        },
+      // 2. EF.COM tanpa Tag 5C (hanya 5F01 + 5F36) -> dibypass dengan jujur, DG1/DG2/SOD tetap sukses
+      final efComMissing5c = Uint8List.fromList([
+        0x60,
+        0x0F,
+        0x5F,
+        0x01,
+        0x04,
+        ...utf8.encode('0107'),
+        0x5F,
+        0x36,
+        0x06,
+        ...utf8.encode('040000'),
+      ]);
+      final chipFromBadCom = await service.readPassport(
+        transceiver: _buildBacCardTransceiver(
+          mrz: utopiaMrz,
+          efCom: efComMissing5c,
+          dg1: dg1,
+          dg2: dg2,
+          sod: specimen.sodBytes,
+        ),
+        cameraMrz: utopiaMrz,
       );
+      expect(chipFromBadCom.efComParsed, isFalse);
+      expect(chipFromBadCom.ldsVersion, equals('N/A'));
+      expect(chipFromBadCom.dataGroupsPresent, equals([1, 2]));
+      expect(chipFromBadCom.rawDg2, equals(dg2));
+      expect(chipFromBadCom.passiveAuth.status, equals(PassiveAuthStatus.genuine));
 
+      // 3. EF.COM mengembalikan SW 6A82 (File Not Found) -> dibypass, DG1/DG2/SOD tetap sukses
+      final chipFromMissingCom = await service.readPassport(
+        transceiver: _buildBacCardTransceiver(
+          mrz: utopiaMrz,
+          efCom: efComMissing5c,
+          dg1: dg1,
+          dg2: dg2,
+          sod: specimen.sodBytes,
+          missingEfCom: true,
+        ),
+        cameraMrz: utopiaMrz,
+      );
+      expect(chipFromMissingCom.efComParsed, isFalse);
+      expect(chipFromMissingCom.ldsVersion, equals('N/A'));
+      expect(chipFromMissingCom.rawDg2, equals(dg2));
+      expect(chipFromMissingCom.passiveAuth.status, equals(PassiveAuthStatus.genuine));
+    });
+
+    test('L1 Negative: NfcPassportService fails honestly when DG2 missing (6A82) or fatal tagLoss/6982 occurs on EF.COM', () async {
+      final utopiaMrz = MrzParser.parse(
+        NfcTestFixtures.utopiaMrzLine1,
+        NfcTestFixtures.utopiaMrzLine2,
+      );
+      final efCom = NfcTestFixtures.createEfComBinary(dataGroups: [0x61, 0x6E]);
+      final dg1 = NfcTestFixtures.createDg1Binary();
+      final dg2 = NfcTestFixtures.createSyntheticDg2Binary(imagePayloadSize: 1024);
+      final sod = NfcTestFixtures.createSodBinary(dg1Bytes: dg1, dg2Bytes: dg2, countryCode: 'UTO');
       final service = NfcPassportService();
-      expect(
-        () => service.readPassport(transceiver: transceiver, cameraMrz: utopiaMrz),
-        throwsA(isA<ValidationFailure>()),
+
+      // 1. DG2 benar-benar absen di chip (SELECT 0102 -> 6A82) -> gagal dengan NfcApduException
+      await expectLater(
+        service.readPassport(
+          transceiver: _buildBacCardTransceiver(
+            mrz: utopiaMrz,
+            efCom: efCom,
+            dg1: dg1,
+            dg2: dg2,
+            sod: sod,
+            missingDg2: true,
+          ),
+          cameraMrz: utopiaMrz,
+        ),
+        throwsA(isA<NfcApduException>()),
+      );
+
+      // 2. Koneksi tag terputus saat membaca EF.COM -> tetap melempar NfcTagLost (tidak dibypass)
+      await expectLater(
+        service.readPassport(
+          transceiver: _buildBacCardTransceiver(
+            mrz: utopiaMrz,
+            efCom: efCom,
+            dg1: dg1,
+            dg2: dg2,
+            sod: sod,
+            throwTagLostOnEfCom: true,
+          ),
+          cameraMrz: utopiaMrz,
+        ),
+        throwsA(isA<NfcTagLost>()),
+      );
+
+      // 3. Autentikasi/SM ditolak saat membaca EF.COM (6982) -> tetap melempar NfcBacFailed (tidak dibypass)
+      await expectLater(
+        service.readPassport(
+          transceiver: _buildBacCardTransceiver(
+            mrz: utopiaMrz,
+            efCom: efCom,
+            dg1: dg1,
+            dg2: dg2,
+            sod: sod,
+            rejectAuthOnEfCom: true,
+          ),
+          cameraMrz: utopiaMrz,
+        ),
+        throwsA(isA<NfcBacFailed>()),
       );
     });
 
@@ -2290,6 +2349,10 @@ MemoryIsoDepTransceiver _buildBacCardTransceiver({
   required Uint8List dg1,
   required Uint8List dg2,
   required Uint8List sod,
+  bool missingEfCom = false,
+  bool missingDg2 = false,
+  bool throwTagLostOnEfCom = false,
+  bool rejectAuthOnEfCom = false,
 }) {
   final kseed = BacCrypto.deriveBacSeedFromMrz(
     documentNumber: mrz.rawDocumentNumber + mrz.rawDocumentNumberCheckDigit,
@@ -2319,7 +2382,9 @@ MemoryIsoDepTransceiver _buildBacCardTransceiver({
     if (do87 != null) macInput.add(do87);
     macInput.add(do99);
     final do8E = ApduService.buildTlv(0x8E, BacCrypto.retailMac(keys.ksMac, macInput.toBytes()));
-    return Uint8List.fromList([if (do87 != null) ...do87, ...do99, ...do8E, sw1, sw2]);
+    final outerSw1 = (sw1 == 0x62 && sw2 == 0x82) ? 0x62 : 0x90;
+    final outerSw2 = (sw1 == 0x62 && sw2 == 0x82) ? 0x82 : 0x00;
+    return Uint8List.fromList([if (do87 != null) ...do87, ...do99, ...do8E, outerSw1, outerSw2]);
   }
 
   return MemoryIsoDepTransceiver(
@@ -2359,9 +2424,25 @@ MemoryIsoDepTransceiver _buildBacCardTransceiver({
       }
       if (apdu[1] == 0xA4 && do87Data != null) {
         final fidHex = do87Data.map((b) => b.toRadixString(16).padLeft(2, '0')).join('').toUpperCase();
-        if (fidHex == '011E') activeFile = efCom;
+        if (fidHex == '011E') {
+          if (throwTagLostOnEfCom) {
+            throw const NfcTagLost('Tag lost during EF.COM SELECT');
+          }
+          if (rejectAuthOnEfCom) {
+            return Uint8List.fromList([0x69, 0x82]);
+          }
+          if (missingEfCom) {
+            return wrapSm(null, 0x6A, 0x82, keys);
+          }
+          activeFile = efCom;
+        }
         if (fidHex == '0101') activeFile = dg1;
-        if (fidHex == '0102') activeFile = dg2;
+        if (fidHex == '0102') {
+          if (missingDg2) {
+            return wrapSm(null, 0x6A, 0x82, keys);
+          }
+          activeFile = dg2;
+        }
         if (fidHex == '011D') activeFile = sod;
         return wrapSm(null, 0x90, 0x00, keys);
       }

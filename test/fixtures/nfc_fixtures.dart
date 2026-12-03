@@ -49,14 +49,25 @@ class NfcTestFixtures {
     return tag61;
   }
 
-  /// Membuat binary EF.COM (Tag 60 -> LDS Version 5F01 & Tag List 5F36)
-  static Uint8List createEfComBinary({String version = '0107', List<int>? dataGroups}) {
+  /// Membuat binary EF.COM standar ICAO Doc 9303 Part 10
+  /// (Tag 60 -> LDS Version 5F01, Unicode Version 5F36, & Tag List 5C)
+  static Uint8List createEfComBinary({
+    String version = '0107',
+    String? unicodeVersion = '040000',
+    List<int>? dataGroups,
+  }) {
     final vBytes = utf8.encode(version);
-    final dgList = dataGroups ?? [0x01, 0x02, 0x0E];
+    final dgList = dataGroups ?? [0x61, 0x75, 0x6E];
 
     final doLds = Uint8List.fromList([0x5F, 0x01, vBytes.length, ...vBytes]);
-    final doTags = Uint8List.fromList([0x5F, 0x36, dgList.length, ...dgList]);
-    final content = Uint8List.fromList([...doLds, ...doTags]);
+    final doUnicode = unicodeVersion != null
+        ? () {
+            final uBytes = utf8.encode(unicodeVersion);
+            return Uint8List.fromList([0x5F, 0x36, uBytes.length, ...uBytes]);
+          }()
+        : Uint8List(0);
+    final doTags = Uint8List.fromList([0x5C, dgList.length, ...dgList]);
+    final content = Uint8List.fromList([...doLds, ...doUnicode, ...doTags]);
 
     return Uint8List.fromList([0x60, content.length, ...content]);
   }

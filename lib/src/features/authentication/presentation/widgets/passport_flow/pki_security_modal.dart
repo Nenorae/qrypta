@@ -76,7 +76,7 @@ class PkiSecurityModal extends StatelessWidget {
                 children: [
                   _buildModalRow('Document Type', 'ePassport / ICAO Doc 9303 TD3'),
                   const Divider(color: Colors.white12, height: 14),
-                  _buildModalRow('LDS Version', chipData?.ldsVersion ?? 'N/A'),
+                  _buildModalRow('LDS Version', _ldsVersionLabel(chipData)),
                   const Divider(color: Colors.white12, height: 14),
                   _buildModalRow(
                     'Data Groups Present',
@@ -150,6 +150,13 @@ class PkiSecurityModal extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  String _ldsVersionLabel(PassportChipData? data) {
+    if (data == null) return 'N/A';
+    if (!data.efComParsed) return 'N/A (EF.COM skipped)';
+    final trimmed = data.ldsVersion.trim();
+    return trimmed.isEmpty ? 'N/A' : trimmed;
   }
 
   String _hashStatusLabel(bool? matched) {

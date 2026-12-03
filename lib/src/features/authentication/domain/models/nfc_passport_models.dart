@@ -151,6 +151,7 @@ class PassiveAuthResult {
 class PassportChipData {
   final String ldsVersion;
   final List<int> dataGroupsPresent;
+  final bool efComParsed;
   final Uint8List rawDg1;
   final Uint8List? rawDg2;
   final Uint8List rawEfSod;
@@ -167,6 +168,7 @@ class PassportChipData {
   const PassportChipData({
     required this.ldsVersion,
     required this.dataGroupsPresent,
+    this.efComParsed = true,
     required this.rawDg1,
     this.rawDg2,
     required this.rawEfSod,
@@ -190,6 +192,7 @@ class PassportChipData {
     return {
       'ldsVersion': ldsVersion,
       'dataGroupsPresent': dataGroupsPresent,
+      'efComParsed': efComParsed,
       'dg2ByteLength': dg2ByteLength,
       'faceImageFormat': faceImageFormat.label,
       'hasDisplayableFacePhoto': hasDisplayableFacePhoto,
