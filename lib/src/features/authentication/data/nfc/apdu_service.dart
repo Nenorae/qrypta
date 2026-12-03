@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/bac_crypto.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/iso_dep_transceiver.dart';
+import 'package:qrypta/src/features/authentication/data/nfc/pace_crypto.dart';
 import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_models.dart';
 
 /// Service penanganan format APDU pintar ISO 7816-4 dan enkapsulasi Secure Messaging (SM) ICAO Doc 9303 Part 11.
@@ -36,15 +37,24 @@ class ApduService {
         return null;
       }
 
-      // 2. READ BINARY (baca hingga 128 byte pertama EF.CardAccess)
+      // 2. READ BINARY (baca hingga 128 byte pertama EF.CardAccess; dukung 6282 EOF & 6Cxx)
       final readApdu = Uint8List.fromList([
         0x00, 0xB0, 0x00, 0x00, 0x80,
       ]);
-      final readResp = await transceiver.transceive(readApdu);
+      var readResp = await transceiver.transceive(readApdu);
       if (readResp.length < 2) return null;
-      final rsw1 = readResp[readResp.length - 2];
-      final rsw2 = readResp[readResp.length - 1];
-      if (rsw1 != 0x90 || rsw2 != 0x00) {
+      var rsw1 = readResp[readResp.length - 2];
+      var rsw2 = readResp[readResp.length - 1];
+      if (rsw1 == 0x6C) {
+        readResp = await transceiver.transceive(
+          Uint8List.fromList([0x00, 0xB0, 0x00, 0x00, rsw2]),
+        );
+        if (readResp.length < 2) return null;
+        rsw1 = readResp[readResp.length - 2];
+        rsw2 = readResp[readResp.length - 1];
+      }
+      final isOkOrEof = (rsw1 == 0x90 && rsw2 == 0x00) || (rsw1 == 0x62 && rsw2 == 0x82);
+      if (!isOkOrEof) {
         return null;
       }
       final rawBytes = readResp.sublist(0, readResp.length - 2);
@@ -55,12 +65,16 @@ class ApduService {
   }
 
   /// Memilih aplikasi ICAO ePassport melalui AID (SELECT APPLICATION by Name).
-  static Future<void> selectPassportApplication(IsoDepTransceiver transceiver) async {
+  /// Mendukung mode plaintext maupun Secure Messaging (PACE/BAC).
+  static Future<void> selectPassportApplication(
+    IsoDepTransceiver transceiver, [
+    BacSessionKeys? sessionKeys,
+  ]) async {
     // CLA=00, INS=A4, P1=04, P2=0C, Lc=07, Data=A0000002471001
     final apdu = Uint8List.fromList([
       0x00, 0xA4, 0x04, 0x0C, passportAid.length, ...passportAid,
     ]);
-    final resp = await transceiver.transceive(apdu);
+    final resp = await _transceiveWrapped(transceiver, apdu, sessionKeys);
     _assertStatusWord(resp, 'Select ePassport application (AID: A0000002471001)');
   }
 
@@ -351,36 +365,47 @@ class ApduService {
   static Uint8List unwrapSecureMessaging(Uint8List protectedResp, BacSessionKeys keys) =>
       _unwrapSecureMessaging(protectedResp, keys);
 
-  /// Membungkus APDU plaintext menjadi protected APDU dengan Secure Messaging ICAO 9303 Part 11.
+  /// Membungkus APDU plaintext menjadi protected APDU dengan Secure Messaging ICAO 9303 Part 11
+  /// (mendukung 3DES-CBC + Retail MAC untuk BAC maupun AES-CBC + AES-CMAC untuk PACE).
   static Uint8List _wrapSecureMessaging(Uint8List plainApdu, BacSessionKeys keys) {
     final int cla = plainApdu[0] | 0x0C; // Masked CLA
     final int ins = plainApdu[1];
     final int p1 = plainApdu[2];
     final int p2 = plainApdu[3];
+    final bool useAes = keys.cipherAlgorithm.isAes;
+    final int blockSize = keys.cipherAlgorithm.blockSize;
+
+    // 1. Inkrementasi SSC sebelum enkripsi (IV AES = E(KSenc, SSC)) dan MAC
+    BacCrypto.incrementSsc(keys.ssc);
 
     final builder = BytesBuilder();
-    // 1. Kriptogram data (DO'87) bila ada data
+    // 2. Kriptogram data (DO'87) bila ada data
     bool hasData = plainApdu.length > 5;
     Uint8List? do87;
     if (hasData) {
       final lc = plainApdu[4];
       final data = plainApdu.sublist(5, 5 + lc);
-      // Padding method 2
-      final padLen = 8 - (data.length % 8);
+      // Padding method 2 (kelipatan 8 byte untuk 3DES, 16 byte untuk AES)
+      final padLen = blockSize - (data.length % blockSize);
       final paddedData = Uint8List(data.length + padLen);
       paddedData.setAll(0, data);
       paddedData[data.length] = 0x80;
 
-      // IV untuk 3DES dalam ICAO Doc 9303 Part 11 Lampiran D.4 SELALU 8 byte nol
-      final iv = Uint8List(8);
-      final encrypted = BacCrypto.des3CbcEncrypt(keys.ksEnc, iv, paddedData);
+      final Uint8List encrypted;
+      if (useAes) {
+        final iv = PaceCrypto.aesEcbEncryptBlock(keys.ksEnc, keys.ssc);
+        encrypted = PaceCrypto.aesCbcEncrypt(keys.ksEnc, iv, paddedData);
+      } else {
+        // IV untuk 3DES dalam ICAO Doc 9303 Part 11 Lampiran D.4 SELALU 8 byte nol
+        encrypted = BacCrypto.des3CbcEncrypt(keys.ksEnc, Uint8List(8), paddedData);
+      }
 
       final do87Payload = Uint8List.fromList([0x01, ...encrypted]); // 0x01 = padding indicator
       do87 = buildTlv(0x87, do87Payload);
       builder.add(do87);
     }
 
-    // 2. Le (DO'97) bila ada Le di akhir
+    // 3. Le (DO'97) bila ada Le di akhir
     Uint8List? do97;
     if (plainApdu.length == 5 || (hasData && plainApdu.length > 5 + plainApdu[4])) {
       final int le = plainApdu.last;
@@ -388,18 +413,21 @@ class ApduService {
       builder.add(do97);
     }
 
-    // 3. Inkrementasi SSC sebelum menghitung MAC
-    BacCrypto.incrementSsc(keys.ssc);
-
-    // 4. Hitung Retail MAC (DO'8E)
-    // Data to MAC: SSC(8) || Padded Masked Header(8: CLA INS P1 P2 80 00 00 00) || DO87 || DO97
+    // 4. Hitung MAC (DO'8E): Retail MAC (BAC) atau AES-CMAC (PACE)
+    // Data to MAC: SSC || Padded Masked Header (8/16 byte) || DO87 || DO97
     final macInputBuilder = BytesBuilder();
     macInputBuilder.add(keys.ssc);
-    macInputBuilder.add([cla, ins, p1, p2, 0x80, 0x00, 0x00, 0x00]);
+    macInputBuilder.add([cla, ins, p1, p2, 0x80]);
+    for (int i = 5; i < blockSize; i++) {
+      macInputBuilder.addByte(0x00);
+    }
     if (do87 != null) macInputBuilder.add(do87);
     if (do97 != null) macInputBuilder.add(do97);
 
-    final mac = BacCrypto.retailMac(keys.ksMac, macInputBuilder.toBytes());
+    final macInput = macInputBuilder.toBytes();
+    final mac = useAes
+        ? PaceCrypto.aesCmac(keys.ksMac, macInput, tagLength: 8)
+        : BacCrypto.retailMac(keys.ksMac, macInput);
     final do8E = buildTlv(0x8E, mac);
     builder.add(do8E);
 
@@ -464,15 +492,19 @@ class ApduService {
       idx += tlv.totalLength;
     }
 
-    // Verifikasi Retail MAC jika ada DO'8E & DO'99 (ICAO Doc 9303 Part 11 §9.8.5)
+    // Verifikasi MAC (Retail MAC untuk 3DES atau AES-CMAC untuk PACE) jika ada DO'8E & DO'99
+    final bool useAes = keys.cipherAlgorithm.isAes;
     if (cardMac != null && rawDo99 != null) {
       final macInputBuilder = BytesBuilder();
       macInputBuilder.add(keys.ssc);
       if (rawDo87 != null) macInputBuilder.add(rawDo87);
       macInputBuilder.add(rawDo99);
-      final expectedMac = BacCrypto.retailMac(keys.ksMac, macInputBuilder.toBytes());
+      final macInput = macInputBuilder.toBytes();
+      final expectedMac = useAes
+          ? PaceCrypto.aesCmac(keys.ksMac, macInput, tagLength: 8)
+          : BacCrypto.retailMac(keys.ksMac, macInput);
       if (!_constantTimeEquals(cardMac, expectedMac)) {
-        throw const NfcApduException('Verifikasi Retail MAC respons chip paspor gagal (Integritas APDU terganggu)');
+        throw const NfcApduException('Verifikasi MAC respons chip paspor gagal (Integritas APDU terganggu)');
       }
     }
 
@@ -490,10 +522,15 @@ class ApduService {
       effectiveSw2 = doSw2;
     }
 
-    // Bila ada data terenkripsi (DO'87), dekripsi dengan KSenc & IV nol (ICAO Doc 9303 Part 11 App D.4)
+    // Bila ada data terenkripsi (DO'87), dekripsi dengan KSenc
     if (encData != null && encData.isNotEmpty) {
-      final iv = Uint8List(8);
-      final decryptedPadded = BacCrypto.des3CbcDecrypt(keys.ksEnc, iv, encData);
+      final Uint8List decryptedPadded;
+      if (useAes) {
+        final iv = PaceCrypto.aesEcbEncryptBlock(keys.ksEnc, keys.ssc);
+        decryptedPadded = PaceCrypto.aesCbcDecrypt(keys.ksEnc, iv, encData);
+      } else {
+        decryptedPadded = BacCrypto.des3CbcDecrypt(keys.ksEnc, Uint8List(8), encData);
+      }
       // Hapus padding method 2 (cari byte 0x80 dari belakang)
       int padIndex = decryptedPadded.length - 1;
       while (padIndex >= 0 && decryptedPadded[padIndex] == 0x00) {

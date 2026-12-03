@@ -10,16 +10,29 @@ import 'package:pointycastle/pointycastle.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
 
+/// Algoritma cipher Secure Messaging (BAC = 3DES, PACE = AES-128/192/256).
+enum SmCipherAlgorithm {
+  des3,
+  aes128,
+  aes192,
+  aes256;
+
+  bool get isAes => this != SmCipherAlgorithm.des3;
+  int get blockSize => isAes ? 16 : 8;
+}
+
 /// Kunci sesi Secure Messaging (SM) hasil negosiasi Mutual Authentication BAC/PACE.
 class BacSessionKeys {
   final Uint8List ksEnc;
   final Uint8List ksMac;
   final Uint8List ssc;
+  final SmCipherAlgorithm cipherAlgorithm;
 
   BacSessionKeys({
     required this.ksEnc,
     required this.ksMac,
     required this.ssc,
+    this.cipherAlgorithm = SmCipherAlgorithm.des3,
   });
 }
 
@@ -37,16 +50,13 @@ class BacCrypto {
     return byte;
   }
 
-  /// Menurunkan Kseed dari informasi zona pembacaan mesin (MRZ) (ICAO Doc 9303 Part 11 §9.7.2).
-  /// [documentNumber]: 9 karakter (diisi '<' bila kurang dari 9) + 1 check digit
-  /// [birthDate]: 6 karakter (YYMMDD) + 1 check digit
-  /// [expiryDate]: 6 karakter (YYMMDD) + 1 check digit
-  static Uint8List deriveBacSeedFromMrz({
+  /// Membangun string canonical `MRZ_information` 24-karakter ICAO Doc 9303 Part 11
+  /// (`DocumentNumber(10) + DateOfBirth(7) + DateOfExpiry(7)`).
+  static String buildMrzInformation({
     required String documentNumber,
     required String birthDate,
     required String expiryDate,
   }) {
-    // 1. Dokumen: sanitasi dan normalisasi 9 karakter + 1 check digit
     final cleanDoc = documentNumber.replaceAll(' ', '').toUpperCase();
     String docNumField = cleanDoc;
     String docCheckDigit = '';
@@ -58,19 +68,25 @@ class BacCrypto {
       docCheckDigit = MrzParser.computeCheckDigit(docNumField).toString();
     }
 
-    // 2. Tanggal Lahir: 6 karakter (YYMMDD) + 1 check digit
     final dobExtracted = _extractYymmddField(birthDate, 'tanggal lahir');
-    final dobField = dobExtracted.field;
-    final dobCheckDigit = dobExtracted.checkDigit;
-
-    // 3. Tanggal Kedaluwarsa: 6 karakter (YYMMDD) + 1 check digit
     final expExtracted = _extractYymmddField(expiryDate, 'tanggal kedaluwarsa');
-    final expField = expExtracted.field;
-    final expCheckDigit = expExtracted.checkDigit;
+    return '$docNumField$docCheckDigit${dobExtracted.field}${dobExtracted.checkDigit}${expExtracted.field}${expExtracted.checkDigit}';
+  }
 
-    // Gabungkan string MRZ_info 24-karakter persis spesifikasi ICAO 9303 Part 11:
-    // MRZ_information = DocumentNumber(10) + DateOfBirth(7) + DateOfExpiry(7)
-    final mrzInfo = '$docNumField$docCheckDigit$dobField$dobCheckDigit$expField$expCheckDigit';
+  /// Menurunkan Kseed (16-byte) dari informasi zona pembacaan mesin (MRZ) (ICAO Doc 9303 Part 11 §9.7.2).
+  /// [documentNumber]: 9 karakter (diisi '<' bila kurang dari 9) + 1 check digit
+  /// [birthDate]: 6 karakter (YYMMDD) + 1 check digit
+  /// [expiryDate]: 6 karakter (YYMMDD) + 1 check digit
+  static Uint8List deriveBacSeedFromMrz({
+    required String documentNumber,
+    required String birthDate,
+    required String expiryDate,
+  }) {
+    final mrzInfo = buildMrzInformation(
+      documentNumber: documentNumber,
+      birthDate: birthDate,
+      expiryDate: expiryDate,
+    );
     final hash = sha1.convert(utf8.encode(mrzInfo)).bytes;
     return Uint8List.fromList(hash.sublist(0, 16));
   }
@@ -207,9 +223,9 @@ class BacCrypto {
     return out;
   }
 
-  /// Inkrementasi Send Sequence Counter (SSC) 8-byte big-endian.
+  /// Inkrementasi Send Sequence Counter (SSC) big-endian (8-byte untuk 3DES/BAC, 16-byte untuk AES/PACE).
   static void incrementSsc(Uint8List ssc) {
-    for (int i = 7; i >= 0; i--) {
+    for (int i = ssc.length - 1; i >= 0; i--) {
       ssc[i] = (ssc[i] + 1) & 0xFF;
       if (ssc[i] != 0) break;
     }

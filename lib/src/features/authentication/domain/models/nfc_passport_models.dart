@@ -214,18 +214,75 @@ class PaceInfo {
   final bool paceSupported;
   final bool paceRequired;
   final String protocolDescription;
+  final String protocolOid;
+  final Uint8List? rawOidBytes;
+  final int version;
+  final int? parameterId;
+  final List<PaceInfo> allMechanisms;
 
   const PaceInfo({
     required this.paceSupported,
     required this.paceRequired,
     required this.protocolDescription,
+    this.protocolOid = '',
+    this.rawOidBytes,
+    this.version = 2,
+    this.parameterId,
+    this.allMechanisms = const [],
   });
 
-  /// Deteksi keberadaan OID id-PACE (0.4.0.127.0.7.2.2.4) di dalam file EF.CardAccess.
+  bool get isSupportedEcdhGmAes =>
+      protocolOid == '0.4.0.127.0.7.2.2.4.2.2' ||
+      protocolOid == '0.4.0.127.0.7.2.2.4.2.3' ||
+      protocolOid == '0.4.0.127.0.7.2.2.4.2.4';
+
+  /// Memilih mekanisme PACE terbaik yang didukung (prioritas ECDH-GM-AES-256/192/128).
+  PaceInfo get preferredMechanism {
+    if (allMechanisms.isEmpty) return this;
+    const priority = [
+      '0.4.0.127.0.7.2.2.4.2.4', // ECDH-GM-AES-CBC-CMAC-256
+      '0.4.0.127.0.7.2.2.4.2.3', // ECDH-GM-AES-CBC-CMAC-192
+      '0.4.0.127.0.7.2.2.4.2.2', // ECDH-GM-AES-CBC-CMAC-128
+    ];
+    for (final oid in priority) {
+      for (final mech in allMechanisms) {
+        if (mech.protocolOid == oid) return mech;
+      }
+    }
+    return allMechanisms.first;
+  }
+
+  /// Deteksi keberadaan dan parameter lengkap OID id-PACE (0.4.0.127.0.7.2.2.4)
+  /// di dalam file EF.CardAccess (`SecurityInfos ::= SET OF SecurityInfo`).
   static PaceInfo? parseFromBytes(Uint8List bytes) {
     if (bytes.isEmpty) return null;
 
-    // Pattern OID id-PACE: 04 00 7F 00 07 02 02 04 (0.4.0.127.0.7.2.2.4)
+    final parsedMechanisms = _parseSecurityInfosAsn1(bytes);
+    if (parsedMechanisms.isNotEmpty) {
+      final primary = PaceInfo(
+        paceSupported: true,
+        paceRequired: true,
+        protocolDescription: parsedMechanisms.first.protocolDescription,
+        protocolOid: parsedMechanisms.first.protocolOid,
+        rawOidBytes: parsedMechanisms.first.rawOidBytes,
+        version: parsedMechanisms.first.version,
+        parameterId: parsedMechanisms.first.parameterId,
+        allMechanisms: parsedMechanisms,
+      ).preferredMechanism;
+
+      return PaceInfo(
+        paceSupported: true,
+        paceRequired: true,
+        protocolDescription: primary.protocolDescription,
+        protocolOid: primary.protocolOid,
+        rawOidBytes: primary.rawOidBytes,
+        version: primary.version,
+        parameterId: primary.parameterId,
+        allMechanisms: parsedMechanisms,
+      );
+    }
+
+    // Fallback pemindaian byte OID id-PACE: 04 00 7F 00 07 02 02 04 (0.4.0.127.0.7.2.2.4)
     final paceOidPrefix = [0x04, 0x00, 0x7F, 0x00, 0x07, 0x02, 0x02, 0x04];
     int foundIndex = -1;
 
@@ -247,27 +304,144 @@ class PaceInfo {
       return null;
     }
 
-    String desc = 'PACE (ICAO Doc 9303 SAC)';
     final nextIndex = foundIndex + paceOidPrefix.length;
+    Uint8List? rawOid;
+    String oidStr = '0.4.0.127.0.7.2.2.4';
+    String desc = 'PACE (ICAO Doc 9303 SAC)';
     if (nextIndex + 1 < bytes.length) {
       final t1 = bytes[nextIndex];
       final t2 = bytes[nextIndex + 1];
-      if (t1 == 0x02 && t2 == 0x02) {
-        desc = 'PACE-ECDH-GM-AES-CBC-CMAC-128';
-      } else if (t1 == 0x02 && t2 == 0x04) {
-        desc = 'PACE-ECDH-GM-AES-CBC-CMAC-256';
-      } else if (t1 == 0x02 && t2 == 0x01) {
-        desc = 'PACE-ECDH-GM-3DES-CBC-CBC';
-      } else if (t1 == 0x04 && t2 == 0x02) {
-        desc = 'PACE-ECDH-IM-AES-CBC-CMAC-128';
-      }
+      rawOid = Uint8List.fromList([...paceOidPrefix, t1, t2]);
+      oidStr = '0.4.0.127.0.7.2.2.4.$t1.$t2';
+      desc = _describePaceSuffix(t1, t2);
     }
 
     return PaceInfo(
       paceSupported: true,
       paceRequired: true,
       protocolDescription: desc,
+      protocolOid: oidStr,
+      rawOidBytes: rawOid,
     );
+  }
+
+  static List<PaceInfo> _parseSecurityInfosAsn1(Uint8List bytes) {
+    final results = <PaceInfo>[];
+    final outer = _readSingleTlv(bytes, 0);
+    if (outer == null || (outer.tag != 0x31 && outer.tag != 0x30)) {
+      return results;
+    }
+
+    const pacePrefix = [0x04, 0x00, 0x7F, 0x00, 0x07, 0x02, 0x02, 0x04];
+    int offset = 0;
+    final setPayload = outer.value;
+    while (offset < setPayload.length) {
+      final seq = _readSingleTlv(setPayload, offset);
+      if (seq == null) break;
+      offset += seq.totalLength;
+      if (seq.tag != 0x30) continue;
+
+      final seqPayload = seq.value;
+      final oidTlv = _readSingleTlv(seqPayload, 0);
+      if (oidTlv == null || oidTlv.tag != 0x06) continue;
+      final oidVal = oidTlv.value;
+      if (oidVal.length != 10) continue;
+      bool matchesPrefix = true;
+      for (int i = 0; i < pacePrefix.length; i++) {
+        if (oidVal[i] != pacePrefix[i]) {
+          matchesPrefix = false;
+          break;
+        }
+      }
+      if (!matchesPrefix) continue;
+
+      final mapping = oidVal[8];
+      final cipher = oidVal[9];
+      if (mapping == 0) continue;
+
+      int innerOffset = oidTlv.totalLength;
+      final verTlv = _readSingleTlv(seqPayload, innerOffset);
+      if (verTlv == null || verTlv.tag != 0x02 || verTlv.value.isEmpty) continue;
+      final version = _decodeSignedOrUnsignedInt(verTlv.value);
+      innerOffset += verTlv.totalLength;
+
+      int? paramId;
+      if (innerOffset < seqPayload.length) {
+        final paramTlv = _readSingleTlv(seqPayload, innerOffset);
+        if (paramTlv != null && paramTlv.tag == 0x02 && paramTlv.value.isNotEmpty) {
+          paramId = _decodeSignedOrUnsignedInt(paramTlv.value);
+        }
+      }
+
+      results.add(
+        PaceInfo(
+          paceSupported: true,
+          paceRequired: true,
+          protocolDescription: _describePaceSuffix(mapping, cipher),
+          protocolOid: '0.4.0.127.0.7.2.2.4.$mapping.$cipher',
+          rawOidBytes: Uint8List.fromList(oidVal),
+          version: version,
+          parameterId: paramId,
+        ),
+      );
+    }
+    return results;
+  }
+
+  static ({int tag, Uint8List value, int totalLength})? _readSingleTlv(
+    Uint8List data,
+    int offset,
+  ) {
+    if (offset >= data.length) return null;
+    int tag = data[offset];
+    int cursor = offset + 1;
+    if ((tag & 0x1F) == 0x1F) {
+      while (cursor < data.length) {
+        final b = data[cursor];
+        tag = (tag << 8) | b;
+        cursor++;
+        if ((b & 0x80) == 0) break;
+      }
+    }
+    if (cursor >= data.length) return null;
+    final firstLen = data[cursor++];
+    int len;
+    if (firstLen < 0x80) {
+      len = firstLen;
+    } else {
+      final numBytes = firstLen & 0x7F;
+      if (numBytes == 0 || numBytes > 3 || cursor + numBytes > data.length) {
+        return null;
+      }
+      len = 0;
+      for (int i = 0; i < numBytes; i++) {
+        len = (len << 8) | data[cursor++];
+      }
+    }
+    if (cursor + len > data.length) return null;
+    return (
+      tag: tag,
+      value: Uint8List.sublistView(data, cursor, cursor + len),
+      totalLength: (cursor + len) - offset,
+    );
+  }
+
+  static int _decodeSignedOrUnsignedInt(Uint8List bytes) {
+    int val = 0;
+    for (final b in bytes) {
+      val = (val << 8) | b;
+    }
+    return val;
+  }
+
+  static String _describePaceSuffix(int t1, int t2) {
+    if (t1 == 0x02 && t2 == 0x02) return 'PACE-ECDH-GM-AES-CBC-CMAC-128';
+    if (t1 == 0x02 && t2 == 0x03) return 'PACE-ECDH-GM-AES-CBC-CMAC-192';
+    if (t1 == 0x02 && t2 == 0x04) return 'PACE-ECDH-GM-AES-CBC-CMAC-256';
+    if (t1 == 0x02 && t2 == 0x01) return 'PACE-ECDH-GM-3DES-CBC-CBC';
+    if (t1 == 0x04 && t2 == 0x02) return 'PACE-ECDH-IM-AES-CBC-CMAC-128';
+    if (t1 == 0x04 && t2 == 0x04) return 'PACE-ECDH-IM-AES-CBC-CMAC-256';
+    return 'PACE (ICAO Doc 9303 SAC)';
   }
 }
 

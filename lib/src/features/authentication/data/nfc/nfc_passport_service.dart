@@ -12,6 +12,7 @@ import 'package:qrypta/src/features/authentication/data/nfc/bac_crypto.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/csca_trust_store.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/dg2_parser.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/iso_dep_transceiver.dart';
+import 'package:qrypta/src/features/authentication/data/nfc/pace_service.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/passive_auth_service.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/passport_image_decoder.dart';
 import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_models.dart';
@@ -19,18 +20,24 @@ import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_mo
 /// Callback untuk memantau kemajuan pembacaan chip NFC secara riil (Phase 8.1 #5).
 typedef NfcProgressCallback = void Function(NfcReadStage stage, String message);
 
-/// Service orkestrasi pembacaan chip e-Passport NFC dan Passive Authentication (Phase 8).
+/// Service orkestrasi pembacaan chip e-Passport NFC dan Passive Authentication (Phase 8 & Fase 5 PACE).
 class NfcPassportService {
   final PassiveAuthService _passiveAuthService;
   final PassportImageDecoder _imageDecoder;
+  final PaceService _paceService;
+  final bool _preferPace;
 
   NfcPassportService({
     PassiveAuthService? passiveAuthService,
     CscaTrustStore? trustStore,
     PassportImageDecoder? imageDecoder,
+    PaceService? paceService,
+    bool preferPace = false,
   })  : _passiveAuthService = passiveAuthService ??
             PassiveAuthService(trustStore: trustStore ?? CscaTrustStore()),
-        _imageDecoder = imageDecoder ?? PassportImageDecoder();
+        _imageDecoder = imageDecoder ?? PassportImageDecoder(),
+        _paceService = paceService ?? const PaceService(),
+        _preferPace = preferPace;
 
   /// Memeriksa ketersediaan dan status hardware NFC pada perangkat fisik (Phase 8.1 #1).
   Future<NfcAvailability> checkHardwareAvailability() async {
@@ -65,85 +72,13 @@ class NfcPassportService {
       paceInfo = null;
     }
 
-    // 2. Select Application ICAO (AID: A0000002471001)
-    onProgress?.call(NfcReadStage.establishingSecureChannel, 'Selecting ICAO ePassport application...');
-    try {
-      await ApduService.selectPassportApplication(transceiver);
-    } on NfcApduException {
-      if (paceInfo != null && paceInfo.paceSupported) {
-        throw NfcPaceRequired(
-          'Chip paspor memproteksi aplikasi ICAO dengan ${paceInfo.protocolDescription}. '
-          'Aplikasi ini mewajibkan kanal PACE (SAC) dan menolak BAC standar.',
-          protocol: paceInfo.protocolDescription,
-        );
-      }
-      rethrow;
-    }
-
-    // 3. Negosiasi BAC (Basic Access Control)
-    onProgress?.call(NfcReadStage.establishingSecureChannel, 'Establishing secure channel (BAC)...');
-    Uint8List rndIcc;
-    try {
-      rndIcc = await ApduService.getChallenge(transceiver);
-    } on NfcApduException catch (e) {
-      if (paceInfo != null && paceInfo.paceSupported) {
-        throw NfcPaceRequired(
-          'Perintah GET CHALLENGE ditolak oleh chip paspor (Status ${e.sw1?.toRadixString(16)}). '
-          'Chip paspor mewajibkan protokol ${paceInfo.protocolDescription}.',
-          protocol: paceInfo.protocolDescription,
-        );
-      }
-      rethrow;
-    }
-
-    // Turunkan kunci Kseed, Kenc, Kmac dari MRZ hasil scan kamera (Phase 5A & ICAO Doc 9303 Part 11)
-    final kseed = BacCrypto.deriveBacSeedFromMrz(
-      documentNumber: cameraMrz.rawDocumentNumber + cameraMrz.rawDocumentNumberCheckDigit,
-      birthDate: cameraMrz.rawBirthDate + cameraMrz.rawBirthDateCheckDigit,
-      expiryDate: cameraMrz.rawExpiryDate + cameraMrz.rawExpiryDateCheckDigit,
-    );
-    final kenc = BacCrypto.deriveBacKey(kseed, 1);
-    final kmac = BacCrypto.deriveBacKey(kseed, 2);
-
-    // Bangkitkan bilangan acak perangkat IFD
-    final random = Random.secure();
-    final rndIfd = Uint8List(8);
-    for (int i = 0; i < 8; i++) {
-      rndIfd[i] = random.nextInt(256);
-    }
-    final kIfd = Uint8List(16);
-    for (int i = 0; i < 16; i++) {
-      kIfd[i] = random.nextInt(256);
-    }
-
-    final authData = BacCrypto.buildExternalAuthenticateData(
-      kenc: kenc,
-      kmac: kmac,
-      rndIcc: rndIcc,
-      rndIfd: rndIfd,
-      kIfd: kIfd,
-    );
-
-    Uint8List cardCryptogram;
-    try {
-      cardCryptogram = await ApduService.externalAuthenticate(transceiver, authData);
-    } on NfcBacFailed {
-      if (paceInfo != null && paceInfo.paceSupported) {
-        throw NfcPaceRequired(
-          'Autentikasi chip paspor ditolak karena chip mewajibkan ${paceInfo.protocolDescription} '
-          'dan menonaktifkan BAC. Diperlukan autentikasi PACE dengan nomor CAN/MRZ.',
-          protocol: paceInfo.protocolDescription,
-        );
-      }
-      rethrow;
-    }
-
-    final sessionKeys = BacCrypto.verifyExternalAuthenticateResponse(
-      kenc: kenc,
-      kmac: kmac,
-      rndIfd: rndIfd,
-      kIfd: kIfd,
-      responseBytes: cardCryptogram,
+    // 2 & 3. Establish Secure Channel: BAC terlebih dahulu (K-3) dengan fallback otomatis ke PACE-ECDH-GM
+    // (atau PACE lebih dulu bila preferPace=true dan EF.CardAccess mendukung ECDH-GM-AES).
+    final sessionKeys = await _establishSecureChannel(
+      transceiver: transceiver,
+      cameraMrz: cameraMrz,
+      paceInfo: paceInfo,
+      onProgress: onProgress,
     );
 
     // 4. Membaca EF.COM (File ID 011E)
@@ -228,6 +163,132 @@ class NfcPassportService {
       faceHeight: decodedPhoto.height,
       faceDecodeError: decodedPhoto.decodeError,
     );
+  }
+
+  Future<BacSessionKeys> _establishSecureChannel({
+    required IsoDepTransceiver transceiver,
+    required MrzParseResult cameraMrz,
+    required PaceInfo? paceInfo,
+    NfcProgressCallback? onProgress,
+  }) async {
+    if (_preferPace &&
+        paceInfo != null &&
+        paceInfo.paceSupported &&
+        paceInfo.preferredMechanism.isSupportedEcdhGmAes) {
+      try {
+        return await _runPaceChannel(
+          transceiver: transceiver,
+          cameraMrz: cameraMrz,
+          paceInfo: paceInfo,
+          onProgress: onProgress,
+        );
+      } on NfcPaceRequired {
+        // Fallback ke BAC jika negosiasi PACE tidak diterima
+      }
+    }
+
+    try {
+      return await _runBacChannel(
+        transceiver: transceiver,
+        cameraMrz: cameraMrz,
+        onProgress: onProgress,
+      );
+    } on NfcApduException {
+      if (paceInfo != null && paceInfo.paceSupported) {
+        return await _runPaceChannel(
+          transceiver: transceiver,
+          cameraMrz: cameraMrz,
+          paceInfo: paceInfo,
+          onProgress: onProgress,
+        );
+      }
+      rethrow;
+    } on NfcBacFailed {
+      if (paceInfo != null && paceInfo.paceSupported) {
+        return await _runPaceChannel(
+          transceiver: transceiver,
+          cameraMrz: cameraMrz,
+          paceInfo: paceInfo,
+          onProgress: onProgress,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Future<BacSessionKeys> _runBacChannel({
+    required IsoDepTransceiver transceiver,
+    required MrzParseResult cameraMrz,
+    NfcProgressCallback? onProgress,
+  }) async {
+    onProgress?.call(
+      NfcReadStage.establishingSecureChannel,
+      'Selecting ICAO ePassport application...',
+    );
+    await ApduService.selectPassportApplication(transceiver);
+
+    onProgress?.call(
+      NfcReadStage.establishingSecureChannel,
+      'Establishing secure channel (BAC)...',
+    );
+    final rndIcc = await ApduService.getChallenge(transceiver);
+
+    final kseed = BacCrypto.deriveBacSeedFromMrz(
+      documentNumber:
+          cameraMrz.rawDocumentNumber + cameraMrz.rawDocumentNumberCheckDigit,
+      birthDate: cameraMrz.rawBirthDate + cameraMrz.rawBirthDateCheckDigit,
+      expiryDate: cameraMrz.rawExpiryDate + cameraMrz.rawExpiryDateCheckDigit,
+    );
+    final kenc = BacCrypto.deriveBacKey(kseed, 1);
+    final kmac = BacCrypto.deriveBacKey(kseed, 2);
+
+    final random = Random.secure();
+    final rndIfd = Uint8List(8);
+    for (int i = 0; i < 8; i++) {
+      rndIfd[i] = random.nextInt(256);
+    }
+    final kIfd = Uint8List(16);
+    for (int i = 0; i < 16; i++) {
+      kIfd[i] = random.nextInt(256);
+    }
+
+    final authData = BacCrypto.buildExternalAuthenticateData(
+      kenc: kenc,
+      kmac: kmac,
+      rndIcc: rndIcc,
+      rndIfd: rndIfd,
+      kIfd: kIfd,
+    );
+    final cardCryptogram =
+        await ApduService.externalAuthenticate(transceiver, authData);
+
+    return BacCrypto.verifyExternalAuthenticateResponse(
+      kenc: kenc,
+      kmac: kmac,
+      rndIfd: rndIfd,
+      kIfd: kIfd,
+      responseBytes: cardCryptogram,
+    );
+  }
+
+  Future<BacSessionKeys> _runPaceChannel({
+    required IsoDepTransceiver transceiver,
+    required MrzParseResult cameraMrz,
+    required PaceInfo paceInfo,
+    NfcProgressCallback? onProgress,
+  }) async {
+    onProgress?.call(
+      NfcReadStage.establishingSecureChannel,
+      'Establishing secure channel (${paceInfo.preferredMechanism.protocolDescription})...',
+    );
+    final keys = await _paceService.establishPaceChannel(
+      transceiver: transceiver,
+      cameraMrz: cameraMrz,
+      paceInfo: paceInfo,
+    );
+    // Pastikan aplikasi eMRTD ICAO dipilih di dalam kanal AES Secure Messaging PACE
+    await ApduService.selectPassportApplication(transceiver, keys);
+    return keys;
   }
 
   /// Memulai sesi scanning NFC fisik dengan polling tag ISO 14443-4 pada HP Android (Phase 8.1).
