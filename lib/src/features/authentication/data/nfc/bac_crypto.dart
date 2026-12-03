@@ -3,6 +3,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:intl/intl.dart';
 import 'package:pointycastle/api.dart';
 import 'package:pointycastle/block/modes/cbc.dart';
 import 'package:pointycastle/pointycastle.dart';
@@ -58,38 +59,64 @@ class BacCrypto {
     }
 
     // 2. Tanggal Lahir: 6 karakter (YYMMDD) + 1 check digit
-    final cleanDob = birthDate.replaceAll(RegExp(r'[^0-9]'), '');
-    String dobField = cleanDob;
-    String dobCheckDigit = '';
-    if (cleanDob.length >= 7) {
-      dobField = cleanDob.substring(0, 6);
-      dobCheckDigit = cleanDob.substring(6, 7);
-    } else if (cleanDob.length == 6) {
-      dobField = cleanDob;
-      dobCheckDigit = MrzParser.computeCheckDigit(dobField).toString();
-    } else {
-      throw const ValidationFailure('Format tanggal lahir MRZ tidak sah untuk penurunan kunci BAC');
-    }
+    final dobExtracted = _extractYymmddField(birthDate, 'tanggal lahir');
+    final dobField = dobExtracted.field;
+    final dobCheckDigit = dobExtracted.checkDigit;
 
     // 3. Tanggal Kedaluwarsa: 6 karakter (YYMMDD) + 1 check digit
-    final cleanExp = expiryDate.replaceAll(RegExp(r'[^0-9]'), '');
-    String expField = cleanExp;
-    String expCheckDigit = '';
-    if (cleanExp.length >= 7) {
-      expField = cleanExp.substring(0, 6);
-      expCheckDigit = cleanExp.substring(6, 7);
-    } else if (cleanExp.length == 6) {
-      expField = cleanExp;
-      expCheckDigit = MrzParser.computeCheckDigit(expField).toString();
-    } else {
-      throw const ValidationFailure('Format tanggal kedaluwarsa MRZ tidak sah untuk penurunan kunci BAC');
-    }
+    final expExtracted = _extractYymmddField(expiryDate, 'tanggal kedaluwarsa');
+    final expField = expExtracted.field;
+    final expCheckDigit = expExtracted.checkDigit;
 
     // Gabungkan string MRZ_info 24-karakter persis spesifikasi ICAO 9303 Part 11:
     // MRZ_information = DocumentNumber(10) + DateOfBirth(7) + DateOfExpiry(7)
     final mrzInfo = '$docNumField$docCheckDigit$dobField$dobCheckDigit$expField$expCheckDigit';
     final hash = sha1.convert(utf8.encode(mrzInfo)).bytes;
     return Uint8List.fromList(hash.sublist(0, 16));
+  }
+
+  /// Ekstraksi 6-digit YYMMDD dan 1 check digit secara toleran dan presisi ICAO Doc 9303 Part 11.
+  static ({String field, String checkDigit}) _extractYymmddField(String input, String fieldName) {
+    final clean = input.replaceAll(' ', '').toUpperCase();
+    final digitsOnly = clean.replaceAll(RegExp(r'[^0-9]'), '');
+
+    // Kasus 1: Input berupa 6 atau 7 digit murni (YYMMDD atau YYMMDDc)
+    if (clean.length == 7 && digitsOnly.length == 7) {
+      return (field: clean.substring(0, 6), checkDigit: clean.substring(6, 7));
+    }
+    if (clean.length == 6 && digitsOnly.length == 6) {
+      return (field: clean, checkDigit: MrzParser.computeCheckDigit(clean).toString());
+    }
+
+    // Kasus 2: Input berupa string tanggal format manusia (contoh: "15 Aug 1995", "1995-08-15")
+    DateTime? dt;
+    if (input.contains(RegExp(r'[a-zA-Z]'))) {
+      try {
+        dt = DateFormat('dd MMM yyyy').tryParse(input.trim()) ??
+            DateFormat('d MMM yyyy').tryParse(input.trim());
+      } on Object {
+        dt = null;
+      }
+    } else if (input.contains('-')) {
+      dt = DateTime.tryParse(input.trim());
+    }
+
+    if (dt != null) {
+      final yy = (dt.year % 100).toString().padLeft(2, '0');
+      final mm = dt.month.toString().padLeft(2, '0');
+      final dd = dt.day.toString().padLeft(2, '0');
+      final yymmdd = '$yy$mm$dd';
+      return (field: yymmdd, checkDigit: MrzParser.computeCheckDigit(yymmdd).toString());
+    }
+
+    // Kasus 3: Jika ada minimal 6 digit
+    if (digitsOnly.length >= 7) {
+      return (field: digitsOnly.substring(0, 6), checkDigit: digitsOnly.substring(6, 7));
+    } else if (digitsOnly.length == 6) {
+      return (field: digitsOnly, checkDigit: MrzParser.computeCheckDigit(digitsOnly).toString());
+    }
+
+    throw ValidationFailure('Format $fieldName MRZ tidak sah untuk penurunan kunci BAC');
   }
 
   /// Menurunkan kunci 16-byte 2-key 3DES dari [kseed] menggunakan counter (1 untuk Kenc, 2 untuk Kmac).
@@ -208,11 +235,12 @@ class BacCrypto {
   }
 
   /// Memverifikasi dan mendekripsi respons kartu pintar dari EXTERNAL AUTHENTICATE (40 byte).
-  /// Mengembalikan [BacSessionKeys] (ksEnc, ksMac, ssc).
+  /// Mengembalikan [BacSessionKeys] (ksEnc, ksMac, ssc) yang diturunkan dari kIFD ^ kICC sesuai ICAO Doc 9303 Part 11 §9.7.2.
   static BacSessionKeys verifyExternalAuthenticateResponse({
     required Uint8List kenc,
     required Uint8List kmac,
     required Uint8List rndIfd,
+    Uint8List? kIfd,
     required Uint8List responseBytes,
   }) {
     if (responseBytes.length < 40) {
@@ -245,12 +273,19 @@ class BacCrypto {
       }
     }
 
-    // 4. Hitung Kseed sesi = kIFD XOR kICC
-    // Untuk ini, pemanggil memegang kIfd; atau Kseed diturunkan dari operasi XOR
-    // Dalam implementasi lengkap: Kseed = kIfd ^ kIcc.
-    // Bila kIfd diinjeksikan:
-    // Session Keys: KSenc = deriveKey(Kseed, 1), KSmac = deriveKey(Kseed, 2)
-    // SSC = RND.ICC[4..7] || RND.IFD[4..7]
+    // 4. Hitung Kseed sesi = kIFD XOR kICC (ICAO Doc 9303 Part 11 §9.7.2 & App D.3)
+    Uint8List effectiveKsEnc = kenc;
+    Uint8List effectiveKsMac = kmac;
+    if (kIfd != null) {
+      final sessionKseed = Uint8List(16);
+      for (int i = 0; i < 16; i++) {
+        sessionKseed[i] = kIfd[i] ^ kIcc[i];
+      }
+      effectiveKsEnc = deriveBacKey(sessionKseed, 1);
+      effectiveKsMac = deriveBacKey(sessionKseed, 2);
+    }
+
+    // Initial Send Sequence Counter (SSC): 4 byte akhir RND.ICC || 4 byte akhir RND.IFD
     final ssc = Uint8List.fromList([
       receivedRndIcc[4],
       receivedRndIcc[5],
@@ -262,11 +297,9 @@ class BacCrypto {
       rndIfd[7],
     ]);
 
-    // Untuk sesi BAC standar:
-    // Mengembalikan keys yang dihitung
     return BacSessionKeys(
-      ksEnc: kenc, // fallback bila kIfd digabung di caller
-      ksMac: kmac,
+      ksEnc: effectiveKsEnc,
+      ksMac: effectiveKsMac,
       ssc: ssc,
     );
   }

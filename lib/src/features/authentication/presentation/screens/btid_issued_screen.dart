@@ -1,6 +1,7 @@
 // lib/src/features/authentication/presentation/screens/btid_issued_screen.dart
 
 import 'dart:developer' as developer;
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qrypta/src/core/config/theme/app_colors.dart';
@@ -16,10 +17,14 @@ import 'package:qrypta/src/features/verification/presentation/widgets/btid_card_
 
 class BtidIssuedScreen extends ConsumerStatefulWidget {
   final MrzParseResult mrzResult;
+  final Uint8List? facePhotoBytes;
+  final PassportAuthSummary? passportAuthSummary;
 
   const BtidIssuedScreen({
     super.key,
     required this.mrzResult,
+    this.facePhotoBytes,
+    this.passportAuthSummary,
   });
 
   @override
@@ -58,14 +63,28 @@ class _BtidIssuedScreenState extends ConsumerState<BtidIssuedScreen> {
 
       developer.log('Step 2: Issuing official BTID Credential from server...', name: 'BtidIssuedScreen');
       // 3. Issue authoritative BTID Credential from server (Phase 5B.1 / F-11 / F-08)
+      // Golden Rule R9: byte foto DG2 & MRZ mentah tidak pernah dikirim ke server.
       final btidIssuanceService = ref.read(btidIssuanceServiceProvider);
-      final credential = await btidIssuanceService.issueCredential(
+      final serverCredential = await btidIssuanceService.issueCredential(
         mrzResult: widget.mrzResult,
         walletAddress: address,
       );
+      final credential = widget.passportAuthSummary != null
+          ? serverCredential.copyWith(
+              passportAuthSummary: widget.passportAuthSummary,
+            )
+          : serverCredential;
 
       // 4. Save credential locally only after authoritative confirmation
       await ref.read(btidCredentialProvider.notifier).saveCredential(credential);
+
+      // 4b. Simpan foto chip paspor (DG2) secara terenkripsi AES-256-GCM lokal (K-1 / R9)
+      if (widget.facePhotoBytes != null && widget.facePhotoBytes!.isNotEmpty) {
+        await ref
+            .read(passportPhotoStorageProvider)
+            .savePhoto(widget.facePhotoBytes!);
+        ref.invalidate(localPassportPhotoProvider);
+      }
 
       // 5. Submit issuance audit record to ezsign-core / Besu (handled with outbox in Phase 4)
       final verificationService = ref.read(blockchainServiceProvider).verification;
@@ -257,6 +276,8 @@ class _BtidIssuedScreenState extends ConsumerState<BtidIssuedScreen> {
           BtidCardWidget(
             credential: credential,
             isMini: false,
+            profilePhotoBytes:
+                widget.facePhotoBytes ?? ref.watch(localPassportPhotoProvider).valueOrNull,
           ),
           const SizedBox(height: 24),
 

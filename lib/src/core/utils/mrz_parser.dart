@@ -55,6 +55,66 @@ class MrzParseResult {
   DateTime? get dob => birthDate;
   DateTime? get expiry => expiryDate;
 
+  /// 9-karakter nomor dokumen (termasuk padding '<') dari baris 2 MRZ (pos 0-9)
+  String get rawDocumentNumber {
+    if (rawLine2.length >= 9) {
+      return rawLine2.substring(0, 9);
+    }
+    return passportNumber.padRight(9, '<');
+  }
+
+  /// 1-karakter check digit nomor dokumen dari baris 2 MRZ (pos 9)
+  String get rawDocumentNumberCheckDigit {
+    if (rawLine2.length >= 10) {
+      return rawLine2.substring(9, 10);
+    }
+    return MrzParser.computeCheckDigit(rawDocumentNumber).toString();
+  }
+
+  /// 6-digit tanggal lahir (YYMMDD) dari baris 2 MRZ (pos 13-19)
+  String get rawBirthDate {
+    if (rawLine2.length >= 19) {
+      return rawLine2.substring(13, 19);
+    }
+    if (birthDate != null) {
+      final yy = (birthDate!.year % 100).toString().padLeft(2, '0');
+      final mm = birthDate!.month.toString().padLeft(2, '0');
+      final dd = birthDate!.day.toString().padLeft(2, '0');
+      return '$yy$mm$dd';
+    }
+    return '';
+  }
+
+  /// 1-digit check digit tanggal lahir dari baris 2 MRZ (pos 19)
+  String get rawBirthDateCheckDigit {
+    if (rawLine2.length >= 20) {
+      return rawLine2.substring(19, 20);
+    }
+    return MrzParser.computeCheckDigit(rawBirthDate).toString();
+  }
+
+  /// 6-digit tanggal kedaluwarsa (YYMMDD) dari baris 2 MRZ (pos 21-27)
+  String get rawExpiryDate {
+    if (rawLine2.length >= 27) {
+      return rawLine2.substring(21, 27);
+    }
+    if (expiryDate != null) {
+      final yy = (expiryDate!.year % 100).toString().padLeft(2, '0');
+      final mm = expiryDate!.month.toString().padLeft(2, '0');
+      final dd = expiryDate!.day.toString().padLeft(2, '0');
+      return '$yy$mm$dd';
+    }
+    return '';
+  }
+
+  /// 1-digit check digit tanggal kedaluwarsa dari baris 2 MRZ (pos 27)
+  String get rawExpiryDateCheckDigit {
+    if (rawLine2.length >= 28) {
+      return rawLine2.substring(27, 28);
+    }
+    return MrzParser.computeCheckDigit(rawExpiryDate).toString();
+  }
+
   /// True jika semua check digit terpenuhi secara sah dan seluruh field identitas utama terisi
   bool get isValid =>
       passportNumber.isNotEmpty &&

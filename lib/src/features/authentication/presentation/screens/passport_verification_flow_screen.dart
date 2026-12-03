@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:nfc_manager/nfc_manager.dart';
 import 'package:qrypta/src/core/config/theme/app_colors.dart';
+import 'package:qrypta/src/core/data/models/btid_credential_model.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/nfc_passport_service.dart';
@@ -57,6 +58,7 @@ class _PassportVerificationFlowScreenState
   String _nfcStageMessage = 'Hold passport firmly against phone NFC area';
   double _nfcProgress = 0.0;
   String? _nfcErrorMessage;
+  AppFailure? _nfcFailure;
   bool _isNfcScanning = false;
   PassportChipData? _chipData;
 
@@ -122,6 +124,7 @@ class _PassportVerificationFlowScreenState
 
     setState(() {
       _nfcAvailability = availability;
+      _nfcFailure = null;
       if (availability == NfcAvailability.disabled) {
         _nfcErrorMessage = 'NFC is disabled. Please turn on NFC in phone settings.';
       } else if (availability == NfcAvailability.unsupported) {
@@ -141,6 +144,7 @@ class _PassportVerificationFlowScreenState
     setState(() {
       _isNfcScanning = true;
       _nfcErrorMessage = null;
+      _nfcFailure = null;
       _nfcStage = NfcReadStage.waitingForPassport;
       _nfcStageMessage = 'Hold passport firmly against phone back antenna';
       _nfcProgress = 0.2;
@@ -160,6 +164,7 @@ class _PassportVerificationFlowScreenState
         if (!mounted) return;
         setState(() {
           _isNfcScanning = false;
+          _nfcFailure = null;
           _chipData = chipData;
           _passiveAuthResult = chipData.passiveAuth;
           _nfcStage = NfcReadStage.completed;
@@ -180,6 +185,7 @@ class _PassportVerificationFlowScreenState
         setState(() {
           _isNfcScanning = false;
           _nfcStage = NfcReadStage.error;
+          _nfcFailure = failure;
           _nfcErrorMessage = failure.message;
         });
       },
@@ -211,6 +217,7 @@ class _PassportVerificationFlowScreenState
       context: context,
       passiveAuthResult: _passiveAuthResult,
       mrzResult: widget.mrzResult,
+      chipData: _chipData,
     );
   }
 
@@ -368,6 +375,8 @@ class _PassportVerificationFlowScreenState
           nfcProgress: _nfcProgress,
           isNfcScanning: _isNfcScanning,
           onRetry: _checkHardwareAndStartNfc,
+          nfcStage: _nfcStage,
+          nfcFailure: _nfcFailure,
         );
       case VerificationStep.auth:
         return PassiveAuthStepView(
@@ -387,13 +396,28 @@ class _PassportVerificationFlowScreenState
           radarAnimation: _radarController,
           livenessComplete: _livenessComplete,
           currentStageMessage: _livenessStages[_livenessStageIndex],
+          passportPhotoBytes: _chipData?.displayableFaceImageBytes,
           onIssueTouristId: _livenessComplete
               ? () {
+                  final pa = _passiveAuthResult;
+                  final PassportAuthSummary? summary = pa == null
+                      ? null
+                      : PassportAuthSummary(
+                          issuingCountry: pa.issuingCountry,
+                          paStatus: pa.status.name,
+                          dscSerial: pa.dscSerial,
+                          cscaCountry: pa.cscaCountry,
+                          dscSubject: pa.dscSubject,
+                          dg1Matched: pa.dgHashesMatched[1] == true,
+                          dg2Matched: pa.dgHashesMatched[2] == true,
+                        );
                   Navigator.pushReplacement(
                     context,
                     MaterialPageRoute(
                       builder: (context) => BtidIssuedScreen(
                         mrzResult: _chipData?.chipMrz ?? widget.mrzResult,
+                        facePhotoBytes: _chipData?.displayableFaceImageBytes,
+                        passportAuthSummary: summary,
                       ),
                     ),
                   );

@@ -57,6 +57,7 @@ class TabHome extends ConsumerWidget {
 
     // Ambil saldo IDRT dari provider tunggal
     final idrtBalance = ref.watch(idrtBalanceFormattedProvider);
+    final profilePhotoBytes = ref.watch(localPassportPhotoProvider).valueOrNull;
 
     return RefreshIndicator(
       onRefresh: () async {
@@ -81,6 +82,7 @@ class TabHome extends ConsumerWidget {
             BtidCardWidget(
               credential: btidCred,
               isMini: true,
+              profilePhotoBytes: profilePhotoBytes,
             ),
           const SizedBox(height: 12),
 

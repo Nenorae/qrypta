@@ -1,5 +1,6 @@
 // lib/src/features/verification/presentation/widgets/btid_card_widget.dart
 
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:qrypta/src/core/config/theme/app_colors.dart';
 import 'package:qrypta/src/core/data/models/btid_credential_model.dart';
@@ -8,12 +9,14 @@ class BtidCardWidget extends StatelessWidget {
   final BtidCredentialModel credential;
   final bool isMini;
   final VoidCallback? onTap;
+  final Uint8List? profilePhotoBytes;
 
   const BtidCardWidget({
     super.key,
     required this.credential,
     this.isMini = false,
     this.onTap,
+    this.profilePhotoBytes,
   });
 
   @override
@@ -167,11 +170,28 @@ class BtidCardWidget extends StatelessWidget {
                             color: AppColors.accent.withValues(alpha: 0.4),
                           ),
                         ),
-                        child: const Icon(
-                          Icons.person_rounded,
-                          size: 38,
-                          color: Color(0xFF94A3B8),
-                        ),
+                        child: profilePhotoBytes != null &&
+                                profilePhotoBytes!.isNotEmpty
+                            ? ClipRRect(
+                                borderRadius: BorderRadius.circular(11),
+                                child: Image.memory(
+                                  profilePhotoBytes!,
+                                  width: 58,
+                                  height: 58,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (context, error, stackTrace) =>
+                                      const Icon(
+                                    Icons.person_rounded,
+                                    size: 38,
+                                    color: Color(0xFF94A3B8),
+                                  ),
+                                ),
+                              )
+                            : const Icon(
+                                Icons.person_rounded,
+                                size: 38,
+                                color: Color(0xFF94A3B8),
+                              ),
                       ),
                       const SizedBox(width: 14),
                       Expanded(
@@ -340,11 +360,26 @@ class BtidCardWidget extends StatelessWidget {
                 color: AppColors.accent.withValues(alpha: 0.2),
                 border: Border.all(color: AppColors.accent),
               ),
-              child: const Icon(
-                Icons.verified_user_rounded,
-                color: AppColors.accent,
-                size: 24,
-              ),
+              child: profilePhotoBytes != null && profilePhotoBytes!.isNotEmpty
+                  ? ClipOval(
+                      child: Image.memory(
+                        profilePhotoBytes!,
+                        width: 44,
+                        height: 44,
+                        fit: BoxFit.cover,
+                        errorBuilder: (context, error, stackTrace) =>
+                            const Icon(
+                          Icons.verified_user_rounded,
+                          color: AppColors.accent,
+                          size: 24,
+                        ),
+                      ),
+                    )
+                  : const Icon(
+                      Icons.verified_user_rounded,
+                      color: AppColors.accent,
+                      size: 24,
+                    ),
             ),
             const SizedBox(width: 12),
             Expanded(

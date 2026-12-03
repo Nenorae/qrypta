@@ -52,3 +52,7 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    implementation("io.github.michaldvorak-gemalto:jp2-android:1.1.0")
+}

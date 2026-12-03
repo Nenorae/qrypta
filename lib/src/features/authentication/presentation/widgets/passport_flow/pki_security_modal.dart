@@ -1,24 +1,28 @@
 // lib/src/features/authentication/presentation/widgets/passport_flow/pki_security_modal.dart
 
 import 'package:flutter/material.dart';
-import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_models.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
+import 'package:qrypta/src/features/authentication/data/nfc/dg2_parser.dart';
+import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_models.dart';
 
-/// Modal rincian keamanan kriptografis PKI paspor (Phase 8.2).
+/// Modal rincian keamanan kriptografis PKI paspor (Phase 8.2 & DG2 Fase 4).
 class PkiSecurityModal extends StatelessWidget {
   final PassiveAuthResult? passiveAuthResult;
   final MrzParseResult mrzResult;
+  final PassportChipData? chipData;
 
   const PkiSecurityModal({
     super.key,
     required this.passiveAuthResult,
     required this.mrzResult,
+    this.chipData,
   });
 
   static void show({
     required BuildContext context,
     required PassiveAuthResult? passiveAuthResult,
     required MrzParseResult mrzResult,
+    PassportChipData? chipData,
   }) {
     showModalBottomSheet(
       context: context,
@@ -27,6 +31,7 @@ class PkiSecurityModal extends StatelessWidget {
       builder: (ctx) => PkiSecurityModal(
         passiveAuthResult: passiveAuthResult,
         mrzResult: mrzResult,
+        chipData: chipData,
       ),
     );
   }
@@ -70,6 +75,35 @@ class PkiSecurityModal extends StatelessWidget {
               child: Column(
                 children: [
                   _buildModalRow('Document Type', 'ePassport / ICAO Doc 9303 TD3'),
+                  const Divider(color: Colors.white12, height: 14),
+                  _buildModalRow('LDS Version', chipData?.ldsVersion ?? 'N/A'),
+                  const Divider(color: Colors.white12, height: 14),
+                  _buildModalRow(
+                    'Data Groups Present',
+                    chipData != null && chipData!.dataGroupsPresent.isNotEmpty
+                        ? chipData!.dataGroupsPresent.map((dg) => 'DG$dg').join(', ')
+                        : 'N/A',
+                  ),
+                  const Divider(color: Colors.white12, height: 14),
+                  _buildModalRow(
+                    'DG1 Hash Status',
+                    _hashStatusLabel(pa?.dgHashesMatched[1]),
+                  ),
+                  const Divider(color: Colors.white12, height: 14),
+                  _buildModalRow(
+                    'DG2 Hash Status',
+                    _hashStatusLabel(pa?.dgHashesMatched[2]),
+                  ),
+                  const Divider(color: Colors.white12, height: 14),
+                  _buildModalRow(
+                    'DG2 Format & Size',
+                    _dg2FormatAndSizeLabel(chipData),
+                  ),
+                  const Divider(color: Colors.white12, height: 14),
+                  _buildModalRow(
+                    'Read Duration',
+                    chipData != null ? '${chipData!.readDurationMs} ms' : 'N/A',
+                  ),
                   const Divider(color: Colors.white12, height: 14),
                   _buildModalRow(
                     'Country Trust Authority',
@@ -116,6 +150,25 @@ class PkiSecurityModal extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  String _hashStatusLabel(bool? matched) {
+    if (matched == null) return 'N/A';
+    return matched ? 'Matched' : 'Mismatch';
+  }
+
+  String _dg2FormatAndSizeLabel(PassportChipData? data) {
+    if (data == null || data.dg2ByteLength == 0) return 'N/A';
+    final format = data.faceImageFormat.isJpeg2000 && data.hasDisplayableFacePhoto
+        ? 'JPEG 2000 -> PNG'
+        : (data.faceImageFormat != PassportFaceImageFormat.unknown
+            ? data.faceImageFormat.label
+            : 'DG2');
+    final kb = (data.dg2ByteLength / 1024).toStringAsFixed(1);
+    final dims = (data.faceWidth != null && data.faceHeight != null)
+        ? ' (${data.faceWidth}×${data.faceHeight})'
+        : '';
+    return '$format · $kb KB$dims';
   }
 
   Widget _buildModalRow(String label, String value) {

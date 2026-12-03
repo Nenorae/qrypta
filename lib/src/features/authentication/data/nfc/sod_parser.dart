@@ -3,8 +3,9 @@
 import 'dart:typed_data';
 import 'package:pointycastle/asn1.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
+import 'package:qrypta/src/features/authentication/data/nfc/x509_crypto_helper.dart';
 
-/// Struktur data Security Object (EF.SOD) yang telah di-decode dari ASN.1 CMS SignedData (Phase 8.2 #1).
+/// Struktur data Security Object (EF.SOD) yang telah di-decode dari ASN.1 CMS SignedData (Phase 8.2 & Fase 3).
 class ParsedSod {
   final String ldsHashAlgorithmOid;
   final String ldsHashAlgorithmName;
@@ -12,7 +13,9 @@ class ParsedSod {
   final Uint8List rawEContent;
   final Uint8List expectedEContentDigest;
   final Uint8List rawSignedAttrs;
+  final String signerDigestAlgorithmOid;
   final String signatureAlgorithmOid;
+  final RsaPssParams? signaturePssParams;
   final Uint8List signatureBytes;
   final DscCertificate dscCertificate;
 
@@ -23,13 +26,15 @@ class ParsedSod {
     required this.rawEContent,
     required this.expectedEContentDigest,
     required this.rawSignedAttrs,
+    required this.signerDigestAlgorithmOid,
     required this.signatureAlgorithmOid,
+    this.signaturePssParams,
     required this.signatureBytes,
     required this.dscCertificate,
   });
 }
 
-/// Metadata sertifikat Document Signer Certificate (DSC) yang diekstrak dari EF.SOD (Phase 8.2).
+/// Metadata sertifikat Document Signer Certificate (DSC) yang diekstrak dari EF.SOD (Phase 8.2 & Fase 3).
 class DscCertificate {
   final String subject;
   final String issuer;
@@ -37,7 +42,10 @@ class DscCertificate {
   final DateTime notBefore;
   final DateTime notAfter;
   final String signatureAlgorithmOid;
+  final RsaPssParams? signaturePssParams;
   final Uint8List rawCertificateBytes;
+  final Uint8List rawTbsCertificate;
+  final Uint8List certSignatureBytes;
   final Uint8List? subjectPublicKey;
 
   const DscCertificate({
@@ -47,30 +55,42 @@ class DscCertificate {
     required this.notBefore,
     required this.notAfter,
     required this.signatureAlgorithmOid,
+    this.signaturePssParams,
     required this.rawCertificateBytes,
+    required this.rawTbsCertificate,
+    required this.certSignatureBytes,
     this.subjectPublicKey,
   });
 
   bool isExpired([DateTime? now]) {
-    final current = now ?? DateTime.now();
-    return current.isBefore(notBefore) || current.isAfter(notAfter);
+    final current = (now ?? DateTime.now()).toUtc();
+    return current.isBefore(notBefore.toUtc()) || current.isAfter(notAfter.toUtc());
   }
 }
 
 /// Parser ASN.1 DER untuk EF.SOD (Tag 77 / CMS SignedData OID 1.2.840.113549.1.7.2).
 class SodParser {
-  /// OID Standar ICAO dan Kriptografi:
   static const String oidSignedData = '1.2.840.113549.1.7.2';
   static const String oidLdsSecurityObject = '2.23.136.1.1.1';
-  static const String oidSha256 = '2.16.840.1.101.3.4.2.1';
-  static const String oidSha1 = '1.3.14.3.2.26';
-  static const String oidSha384 = '2.16.840.1.101.3.4.2.2';
-  static const String oidSha512 = '2.16.840.1.101.3.4.2.3';
   static const String oidMessageDigest = '1.2.840.113549.1.9.4';
   static const String oidContentType = '1.2.840.113549.1.9.3';
-  static const String oidRsaEncryption = '1.2.840.113549.1.1.1';
-  static const String oidSha256WithRsa = '1.2.840.113549.1.1.11';
-  static const String oidEcdsaWithSha256 = '1.2.840.10045.4.3.2';
+
+  static const String oidSha1 = X509CryptoHelper.oidSha1;
+  static const String oidSha224 = X509CryptoHelper.oidSha224;
+  static const String oidSha256 = X509CryptoHelper.oidSha256;
+  static const String oidSha384 = X509CryptoHelper.oidSha384;
+  static const String oidSha512 = X509CryptoHelper.oidSha512;
+  static const String oidRsaEncryption = X509CryptoHelper.oidRsaEncryption;
+  static const String oidSha1WithRsa = X509CryptoHelper.oidSha1WithRsa;
+  static const String oidSha224WithRsa = X509CryptoHelper.oidSha224WithRsa;
+  static const String oidSha256WithRsa = X509CryptoHelper.oidSha256WithRsa;
+  static const String oidSha384WithRsa = X509CryptoHelper.oidSha384WithRsa;
+  static const String oidSha512WithRsa = X509CryptoHelper.oidSha512WithRsa;
+  static const String oidRsassaPss = X509CryptoHelper.oidRsassaPss;
+  static const String oidEcPublicKey = X509CryptoHelper.oidEcPublicKey;
+  static const String oidEcdsaWithSha256 = X509CryptoHelper.oidEcdsaWithSha256;
+  static const String oidEcdsaWithSha384 = X509CryptoHelper.oidEcdsaWithSha384;
+  static const String oidEcdsaWithSha512 = X509CryptoHelper.oidEcdsaWithSha512;
 
   /// Mem-parsing raw bytes EF.SOD menjadi objek terstruktur [ParsedSod].
   static ParsedSod parse(Uint8List rawBytes) {
@@ -79,71 +99,53 @@ class SodParser {
     }
 
     try {
-      Uint8List derBytes = rawBytes;
-      // Bila diawali Tag 77 (Application constructed EF.SOD), buang header Tag 77
-      if (rawBytes[0] == 0x77) {
-        int offset = 2;
-        if (rawBytes[1] == 0x81) {
-          offset = 3;
-        } else if (rawBytes[1] == 0x82) {
-          offset = 4;
-        }
-        derBytes = rawBytes.sublist(offset);
+      final Uint8List derBytes = _unwrapTag77IfPresent(rawBytes);
+      final topObject = ASN1Parser(derBytes).nextObject();
+      if (topObject is! ASN1Sequence || topObject.elements == null || topObject.elements!.length < 2) {
+        throw const ValidationFailure('ContentInfo EF.SOD bukan SEQUENCE ASN.1 yang valid');
       }
 
-      final parser = ASN1Parser(derBytes);
-      final topObject = parser.nextObject();
-      if (topObject is! ASN1Sequence) {
-        throw const ValidationFailure('ContentInfo EF.SOD bukan SEQUENCE ASN.1');
-      }
-
-      // ContentInfo SEQUENCE:
-      // 0: ContentType OID (harus SignedData 1.2.840.113549.1.7.2)
-      // 1: [0] EXPLICIT content (SignedData SEQUENCE)
-      final contentTypeOid = (topObject.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString;
+      final contentTypeOid =
+          (topObject.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString;
       if (contentTypeOid != oidSignedData) {
         throw ValidationFailure('ContentType EF.SOD bukan SignedData: $contentTypeOid');
       }
 
       final contentWrapper = topObject.elements![1];
-      ASN1Sequence signedDataSeq;
+      final ASN1Sequence signedDataSeq;
       if (contentWrapper is ASN1Sequence) {
         signedDataSeq = contentWrapper;
       } else {
-        // Tagged object [0]
-        final innerParser = ASN1Parser(contentWrapper.valueBytes);
-        signedDataSeq = innerParser.nextObject() as ASN1Sequence;
+        signedDataSeq = ASN1Parser(contentWrapper.valueBytes).nextObject() as ASN1Sequence;
       }
 
-      // SignedData SEQUENCE:
-      // 0: version INTEGER (biasanya 3)
-      // 1: digestAlgorithms SET
-      // 2: encapContentInfo SEQUENCE
-      // 3: certificates [0] IMPLICIT (opsional)
-      // 4: signerInfos SET
-      final encapContentInfo = signedDataSeq.elements![2] as ASN1Sequence;
-      final encapTypeOid = (encapContentInfo.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString;
+      final sdElems = signedDataSeq.elements;
+      if (sdElems == null || sdElems.length < 4) {
+        throw const ValidationFailure('SignedData EF.SOD tidak lengkap');
+      }
+
+      // Parse encapContentInfo (index 2)
+      final encapContentInfo = sdElems[2] as ASN1Sequence;
+      final encapTypeOid =
+          (encapContentInfo.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString;
       if (encapTypeOid != oidLdsSecurityObject) {
         throw ValidationFailure('EncapContentInfo bukan LDSSecurityObject: $encapTypeOid');
       }
 
       final eContentOctets = encapContentInfo.elements![1];
-      Uint8List rawEContent;
+      final Uint8List rawEContent;
       if (eContentOctets is ASN1OctetString) {
         rawEContent = eContentOctets.valueBytes!;
       } else {
-        // Tagged object
-        final innerParser = ASN1Parser(eContentOctets.valueBytes);
-        final obj = innerParser.nextObject();
-        rawEContent = obj is ASN1OctetString ? obj.valueBytes! : eContentOctets.valueBytes!;
+        final inner = ASN1Parser(eContentOctets.valueBytes).nextObject();
+        rawEContent = inner is ASN1OctetString ? inner.valueBytes! : eContentOctets.valueBytes!;
       }
 
-      // 3. Parse LDSSecurityObject dari rawEContent:
-      // SEQUENCE { version INTEGER, hashAlgorithm AlgorithmIdentifier, dataGroupHashValues SEQUENCE OF DataGroupHash }
-      final ldsParser = ASN1Parser(rawEContent);
-      final ldsSeq = ldsParser.nextObject() as ASN1Sequence;
+      // Parse LDSSecurityObject
+      final ldsSeq = ASN1Parser(rawEContent).nextObject() as ASN1Sequence;
       final hashAlgoSeq = ldsSeq.elements![1] as ASN1Sequence;
-      final ldsHashAlgoOid = (hashAlgoSeq.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString ?? oidSha256;
+      final ldsHashAlgoOid =
+          (hashAlgoSeq.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString ?? oidSha256;
       final dgHashSeq = ldsSeq.elements![2] as ASN1Sequence;
 
       final Map<int, Uint8List> dgHashes = {};
@@ -154,50 +156,74 @@ class SodParser {
         dgHashes[dgNum] = dgVal;
       }
 
-      // 4. Cari Sertifikat DSC dan SignerInfos:
+      // Cari [0] certificates dan SignerInfos SET di SignedData (index >= 3)
       ASN1Object? certsObj;
       ASN1Set? signerInfosSet;
-
-      if (signedDataSeq.elements!.length >= 5) {
-        certsObj = signedDataSeq.elements![3];
-        final last = signedDataSeq.elements!.last;
-        if (last is ASN1Set) signerInfosSet = last;
-      } else if (signedDataSeq.elements!.length >= 4) {
-        final last = signedDataSeq.elements!.last;
-        if (last is ASN1Set) signerInfosSet = last;
-      }
-
-      signerInfosSet ??= signedDataSeq.elements!.last as ASN1Set;
-
-      // 5. Parse SignerInfo:
-      final signerInfo = signerInfosSet.elements![0] as ASN1Sequence;
-      // Elements: version, sid, digestAlgorithm, signedAttrs [0] IMPLICIT, signatureAlgorithm, signature
-      ASN1Object? signedAttrsObj;
-      String sigAlgoOid = '';
-      Uint8List sigBytes = Uint8List(0);
-
-      for (final elem in signerInfo.elements!) {
+      for (int i = 3; i < sdElems.length; i++) {
+        final elem = sdElems[i];
         if (elem.tag == 0xA0) {
-          signedAttrsObj = elem;
-        } else if (elem is ASN1Sequence && sigAlgoOid.isEmpty) {
-          if (elem.elements!.isNotEmpty && elem.elements![0] is ASN1ObjectIdentifier) {
-            sigAlgoOid = (elem.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString ?? '';
-          }
-        } else if (elem is ASN1OctetString) {
-          sigBytes = elem.valueBytes!;
+          certsObj = elem;
+        } else if (elem is ASN1Set && i == sdElems.length - 1) {
+          signerInfosSet = elem;
+        } else if (elem is ASN1Set && certsObj == null) {
+          certsObj = elem;
         }
       }
 
-      // 6. Ekstrak messageDigest dari signedAttrs:
+      if (signerInfosSet == null ||
+          signerInfosSet.elements == null ||
+          signerInfosSet.elements!.isEmpty) {
+        throw const ValidationFailure('SignerInfos EF.SOD kosong atau tidak ditemukan');
+      }
+
+      // Parse SignerInfo[0] sesuai RFC 5652:
+      // version(0), sid(1), digestAlgorithm(2), [0] signedAttrs (opsional), signatureAlgorithm, signature
+      final signerInfo = signerInfosSet.elements![0] as ASN1Sequence;
+      final siElems = signerInfo.elements!;
+      if (siElems.length < 5) {
+        throw const ValidationFailure('Elemen SignerInfo EF.SOD tidak lengkap');
+      }
+
+      final signerDigestSeq = siElems[2] as ASN1Sequence;
+      final signerDigestAlgoOid =
+          (signerDigestSeq.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString ??
+              ldsHashAlgoOid;
+
+      ASN1Object? signedAttrsObj;
+      String sigAlgoOid = '';
+      RsaPssParams? sigPssParams;
+      Uint8List sigBytes = Uint8List(0);
+
+      for (int i = 3; i < siElems.length; i++) {
+        final elem = siElems[i];
+        if (elem.tag == 0xA0) {
+          signedAttrsObj = elem;
+        } else if (elem is ASN1Sequence && sigAlgoOid.isEmpty) {
+          final parsedAlg = X509CryptoHelper.parseAlgorithmIdentifier(elem);
+          sigAlgoOid = parsedAlg.oid;
+          sigPssParams = parsedAlg.pssParams;
+        } else if (elem is ASN1OctetString) {
+          sigBytes = elem.valueBytes ?? Uint8List(0);
+        }
+      }
+
+      // RFC 5652 §5.4: untuk verifikasi tanda tangan, outer tag [0] (0xA0) diganti SET (0x31)
       Uint8List expectedDigest = Uint8List(0);
-      Uint8List rawSignedAttrs = signedAttrsObj?.encodedBytes ?? Uint8List(0);
+      Uint8List rawSignedAttrs = Uint8List(0);
 
       if (signedAttrsObj != null) {
+        final encodedAttrs = X509CryptoHelper.exactDerBytes(signedAttrsObj);
+        if (encodedAttrs.isNotEmpty) {
+          rawSignedAttrs = encodedAttrs;
+          rawSignedAttrs[0] = 0x31; // EXPLICIT SET OF tag per RFC 5652
+        }
+
         final attrsParser = ASN1Parser(signedAttrsObj.valueBytes);
         while (attrsParser.hasNext()) {
           final attrObj = attrsParser.nextObject();
-          if (attrObj is ASN1Sequence) {
-            final attrOid = (attrObj.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString;
+          if (attrObj is ASN1Sequence && attrObj.elements != null && attrObj.elements!.length >= 2) {
+            final attrOid =
+                (attrObj.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString;
             if (attrOid == oidMessageDigest) {
               final attrSet = attrObj.elements![1] as ASN1Set;
               expectedDigest = (attrSet.elements![0] as ASN1OctetString).valueBytes!;
@@ -206,17 +232,18 @@ class SodParser {
         }
       }
 
-      // 7. Parse DSC Certificate (jika ada)
-      final dsc = _extractDscCertificate(certsObj, sigAlgoOid);
+      final dsc = _extractDscCertificate(certsObj);
 
       return ParsedSod(
         ldsHashAlgorithmOid: ldsHashAlgoOid,
-        ldsHashAlgorithmName: _oidToAlgorithmName(ldsHashAlgoOid),
+        ldsHashAlgorithmName: X509CryptoHelper.digestOidToName(ldsHashAlgoOid),
         dataGroupHashes: dgHashes,
         rawEContent: rawEContent,
         expectedEContentDigest: expectedDigest,
         rawSignedAttrs: rawSignedAttrs,
+        signerDigestAlgorithmOid: signerDigestAlgoOid,
         signatureAlgorithmOid: sigAlgoOid,
+        signaturePssParams: sigPssParams,
         signatureBytes: sigBytes,
         dscCertificate: dsc,
       );
@@ -226,110 +253,59 @@ class SodParser {
     }
   }
 
-  static DscCertificate _extractDscCertificate(ASN1Object? certsObj, String defaultSigAlgo) {
+  static Uint8List _unwrapTag77IfPresent(Uint8List rawBytes) {
+    if (rawBytes[0] != 0x77) return rawBytes;
+    if (rawBytes.length < 2) {
+      throw const ValidationFailure('Header Tag 0x77 EF.SOD terpotong');
+    }
+    final lenByte = rawBytes[1];
+    int offset = 2;
+    if ((lenByte & 0x80) != 0) {
+      final numLenBytes = lenByte & 0x7F;
+      if (numLenBytes == 0 || rawBytes.length < 2 + numLenBytes) {
+        throw const ValidationFailure('Panjang ASN.1 Tag 0x77 EF.SOD tidak valid');
+      }
+      offset = 2 + numLenBytes;
+    }
+    return rawBytes.sublist(offset);
+  }
+
+  static DscCertificate _extractDscCertificate(ASN1Object? certsObj) {
     if (certsObj == null) {
-      return DscCertificate(
-        subject: 'CN=Unknown Document Signer',
-        issuer: 'CN=Unknown CSCA',
-        serialNumber: '00',
-        notBefore: DateTime.now().subtract(const Duration(days: 30)),
-        notAfter: DateTime.now().add(const Duration(days: 365)),
-        signatureAlgorithmOid: defaultSigAlgo,
-        rawCertificateBytes: Uint8List(0),
-      );
+      throw const ValidationFailure('Sertifikat Document Signer (DSC) tidak ditemukan dalam EF.SOD');
     }
 
-    try {
-      ASN1Sequence certSeq;
-      if (certsObj is ASN1Set && certsObj.elements != null && certsObj.elements!.isNotEmpty) {
-        final first = certsObj.elements![0];
-        certSeq = first is ASN1Sequence ? first : (ASN1Parser(first.encodedBytes!).nextObject() as ASN1Sequence);
-      } else if (certsObj is ASN1Sequence) {
-        certSeq = certsObj;
-      } else {
-        final certParser = ASN1Parser(certsObj.valueBytes);
-        certSeq = certParser.nextObject() as ASN1Sequence;
+    final ASN1Sequence certSeq;
+    if (certsObj is ASN1Set && certsObj.elements != null && certsObj.elements!.isNotEmpty) {
+      final first = certsObj.elements![0];
+      certSeq = first is ASN1Sequence
+          ? first
+          : (ASN1Parser(X509CryptoHelper.exactDerBytes(first)).nextObject() as ASN1Sequence);
+    } else if (certsObj is ASN1Sequence) {
+      certSeq = certsObj;
+    } else {
+      final certParser = ASN1Parser(certsObj.valueBytes);
+      final parsedObj = certParser.nextObject();
+      if (parsedObj is! ASN1Sequence) {
+        throw const ValidationFailure('Elemen sertifikat DSC bukan SEQUENCE X.509');
       }
-
-      final tbsCert = certSeq.elements![0] as ASN1Sequence;
-
-      // TBSCertificate: version, serial, signature, issuer, validity, subject, subjectPublicKeyInfo
-      final serialInt = (tbsCert.elements![1] as ASN1Integer).integer!;
-      final serialHex = serialInt.toRadixString(16).toUpperCase();
-
-      final issuerSeq = tbsCert.elements![3] as ASN1Sequence;
-      final issuerStr = _formatDistinguishedName(issuerSeq);
-
-      final validitySeq = tbsCert.elements![4] as ASN1Sequence;
-      final notBefore = _parseAsn1Time(validitySeq.elements![0]);
-      final notAfter = _parseAsn1Time(validitySeq.elements![1]);
-
-      final subjectSeq = tbsCert.elements![5] as ASN1Sequence;
-      final subjectStr = _formatDistinguishedName(subjectSeq);
-
-      return DscCertificate(
-        subject: subjectStr,
-        issuer: issuerStr,
-        serialNumber: serialHex,
-        notBefore: notBefore,
-        notAfter: notAfter,
-        signatureAlgorithmOid: defaultSigAlgo,
-        rawCertificateBytes: certSeq.encodedBytes ?? Uint8List(0),
-      );
-    } on Object catch (e) {
-      if (e is AppFailure) rethrow;
-      throw ValidationFailure('Gagal mengurai sertifikat DSC dalam EF.SOD: $e');
+      certSeq = parsedObj;
     }
-  }
 
-  static String _formatDistinguishedName(ASN1Sequence nameSeq) {
-    final buffer = StringBuffer();
-    for (final rdnElem in nameSeq.elements!) {
-      if (rdnElem is ASN1Set && rdnElem.elements!.isNotEmpty) {
-        final rdnSeq = rdnElem.elements![0] as ASN1Sequence;
-        final oid = (rdnSeq.elements![0] as ASN1ObjectIdentifier).objectIdentifierAsString;
-        final valObj = rdnSeq.elements![1];
-        String label = 'OID.$oid';
-        if (oid == '2.5.4.3') label = 'CN';
-        if (oid == '2.5.4.6') label = 'C';
-        if (oid == '2.5.4.10') label = 'O';
-        if (oid == '2.5.4.11') label = 'OU';
+    final parsedX509 = X509CryptoHelper.parseX509CertificateSequence(certSeq);
 
-        final valStr = valObj is ASN1PrintableString
-            ? valObj.stringValue
-            : (valObj is ASN1UTF8String ? valObj.utf8StringValue : valObj.valueBytes?.toString() ?? '');
-        if (buffer.isNotEmpty) buffer.write(', ');
-        buffer.write('$label=$valStr');
-      }
-    }
-    return buffer.isEmpty ? 'Unknown DN' : buffer.toString();
-  }
-
-  static DateTime _parseAsn1Time(ASN1Object timeObj) {
-    if (timeObj is ASN1UtcTime) {
-      return timeObj.time ?? DateTime.now();
-    } else if (timeObj is ASN1GeneralizedTime) {
-      return timeObj.dateTimeValue ?? DateTime.now();
-    }
-    return DateTime.now();
-  }
-
-  static String _oidToAlgorithmName(String oid) {
-    switch (oid) {
-      case oidSha256:
-        return 'SHA-256';
-      case oidSha1:
-        return 'SHA-1';
-      case oidSha384:
-        return 'SHA-384';
-      case oidSha512:
-        return 'SHA-512';
-      case oidSha256WithRsa:
-        return 'RSA-SHA256';
-      case oidEcdsaWithSha256:
-        return 'ECDSA-SHA256';
-      default:
-        return 'OID-$oid';
-    }
+    return DscCertificate(
+      subject: parsedX509.subject,
+      issuer: parsedX509.issuer,
+      serialNumber: parsedX509.serialNumberHex,
+      notBefore: parsedX509.notBefore,
+      notAfter: parsedX509.notAfter,
+      signatureAlgorithmOid: parsedX509.signatureAlgorithmOid,
+      signaturePssParams: parsedX509.signaturePssParams,
+      rawCertificateBytes: parsedX509.rawCertificateBytes,
+      rawTbsCertificate: parsedX509.rawTbsCertificate,
+      certSignatureBytes: parsedX509.signatureBytes,
+      subjectPublicKey: parsedX509.subjectPublicKeyInfoBytes,
+    );
   }
 }

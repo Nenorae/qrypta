@@ -1,8 +1,10 @@
 // lib/src/features/authentication/presentation/widgets/passport_flow/nfc_step_view.dart
 
 import 'package:flutter/material.dart';
+import 'package:qrypta/src/core/error/app_failure.dart';
+import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_models.dart';
 
-/// Tampilan tahap pembacaan chip e-Passport via NFC (Phase 8.1).
+/// Tampilan tahap pembacaan chip e-Passport via NFC (Phase 8.1 & DG2 Fase 4).
 class NfcStepView extends StatelessWidget {
   final Animation<double> pulseAnimation;
   final String? nfcErrorMessage;
@@ -10,6 +12,8 @@ class NfcStepView extends StatelessWidget {
   final double nfcProgress;
   final bool isNfcScanning;
   final VoidCallback onRetry;
+  final NfcReadStage? nfcStage;
+  final AppFailure? nfcFailure;
 
   const NfcStepView({
     super.key,
@@ -19,6 +23,8 @@ class NfcStepView extends StatelessWidget {
     required this.nfcProgress,
     required this.isNfcScanning,
     required this.onRetry,
+    this.nfcStage,
+    this.nfcFailure,
   });
 
   @override
@@ -98,6 +104,27 @@ class NfcStepView extends StatelessWidget {
         const SizedBox(height: 36),
 
         // Tahapan Teks Berurutan Real-Time
+        if (nfcErrorMessage == null && nfcStage == NfcReadStage.readingDg2) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF2DD4BF).withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: const Color(0xFF2DD4BF).withValues(alpha: 0.5),
+              ),
+            ),
+            child: const Text(
+              'EF.DG2 · Portrait Photo Transfer',
+              style: TextStyle(
+                color: Color(0xFF2DD4BF),
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         Text(
           nfcErrorMessage ?? nfcStageMessage,
           textAlign: TextAlign.center,
@@ -108,6 +135,11 @@ class NfcStepView extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 16),
+
+        if (nfcFailure is NfcPaceRequired) ...[
+          _buildPaceDiagnosticCard(nfcFailure! as NfcPaceRequired),
+          const SizedBox(height: 14),
+        ],
 
         // Progress Bar
         ClipRRect(
@@ -159,6 +191,50 @@ class NfcStepView extends StatelessWidget {
           ),
         const SizedBox(height: 10),
       ],
+    );
+  }
+
+  Widget _buildPaceDiagnosticCard(NfcPaceRequired paceFailure) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E1A0F),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: const Color(0xFFF59E0B).withValues(alpha: 0.65),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: const [
+              Icon(Icons.lock_clock_rounded, color: Color(0xFFF59E0B), size: 16),
+              SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'PACE / SAC Protocol Required',
+                  style: TextStyle(
+                    color: Color(0xFFF59E0B),
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Protokol terdeteksi di EF.CardAccess: ${paceFailure.protocol}. '
+            'Chip paspor ini menolak otentikasi BAC standar dan memerlukan kanal PACE.',
+            style: TextStyle(
+              color: Colors.white.withValues(alpha: 0.78),
+              fontSize: 11,
+              height: 1.35,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

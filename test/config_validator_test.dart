@@ -194,5 +194,20 @@ void main() {
 
       expect(errors.any((e) => e.contains("FLAVOR 'testing_unknown' tidak valid")), isTrue);
     });
+
+    test('Tailscale CGNAT WireGuard IP (100.64.0.0/10) is permitted in Prod/Staging', () {
+      final errors = ConfigValidator.validateValues(
+        flavor: 'prod',
+        rpcUrl: 'http://100.73.28.17:8545',
+        chainId: 1337,
+        graphqlUrl: 'http://100.73.28.17:4000/graphql',
+        ezsignUrl: 'http://100.73.28.17:3000/api/v1',
+        idrtContractAddress: '0xF12b5dd4EAD5F743C6BaA640B0216200e89B60Da',
+        idrtDecimals: 18,
+        bapendaTreasuryAddress: '0x3565E871c841A8cE127B0e05Eb512a865F93845B',
+      );
+
+      expect(errors, isEmpty);
+    });
   });
 }

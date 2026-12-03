@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qrypta/src/core/config/blockchain_config.dart';
 import 'package:qrypta/src/core/config/theme/app_colors.dart';
+import 'package:qrypta/src/core/data/models/btid_credential_model.dart';
 import 'package:qrypta/src/features/authentication/presentation/providers/btid_provider.dart';
 import 'package:qrypta/src/features/verification/presentation/screens/dynamic_qr_screen.dart';
 import 'package:qrypta/src/features/verification/presentation/widgets/btid_card_widget.dart';
@@ -14,6 +15,7 @@ class TabId extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final btidCred = ref.watch(btidCredentialProvider);
+    final profilePhotoBytes = ref.watch(localPassportPhotoProvider).valueOrNull;
 
     if (btidCred == null) {
       return const Scaffold(
@@ -56,6 +58,7 @@ class TabId extends ConsumerWidget {
               BtidCardWidget(
                 credential: btidCred,
                 isMini: false,
+                profilePhotoBytes: profilePhotoBytes,
               ),
               const SizedBox(height: 20),
 
@@ -182,7 +185,50 @@ class TabId extends ConsumerWidget {
     );
   }
 
-  void _showSecurityDetails(BuildContext context, dynamic btidCred) {
+  void _showSecurityDetails(BuildContext context, BtidCredentialModel btidCred) {
+    final summary = btidCred.passportAuthSummary;
+    final String chipAuthText;
+    final bool chipAuthSuccess;
+    Color? chipAuthColor;
+    IconData? chipAuthIcon;
+
+    if (summary == null) {
+      chipAuthText = 'Passive Auth (ICAO 9303 SOD)';
+      chipAuthSuccess = true;
+    } else if (summary.isGenuine) {
+      chipAuthText = 'Passive Auth · VALIDATED · GENUINE';
+      chipAuthSuccess = true;
+    } else if (summary.isUnverifiedNoTrustAnchor) {
+      chipAuthText = '${summary.issuingCountry} · UNVERIFIED_NO_TRUST_ANCHOR';
+      chipAuthSuccess = false;
+      chipAuthColor = const Color(0xFFF59E0B);
+      chipAuthIcon = Icons.warning_amber_rounded;
+    } else {
+      chipAuthText = 'Passive Auth · ${summary.paStatus}';
+      chipAuthSuccess = false;
+      chipAuthColor = Colors.redAccent;
+      chipAuthIcon = Icons.error_outline_rounded;
+    }
+
+    final String dsText = summary != null
+        ? summary.displayAuthorityLabel
+        : '${btidCred.nationality} · Metadata not recorded';
+    final bool dsSuccess = summary?.isGenuine == true;
+    final Color? dsColor = summary == null
+        ? const Color(0xFF94A3B8)
+        : (summary.isGenuine
+            ? null
+            : (summary.isUnverifiedNoTrustAnchor
+                ? const Color(0xFFF59E0B)
+                : Colors.redAccent));
+    final IconData dsIcon = summary == null
+        ? Icons.info_outline_rounded
+        : (summary.isGenuine
+            ? Icons.check_circle_rounded
+            : (summary.isUnverifiedNoTrustAnchor
+                ? Icons.warning_amber_rounded
+                : Icons.error_outline_rounded));
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -223,8 +269,20 @@ class TabId extends ConsumerWidget {
                   ],
                 ),
                 const SizedBox(height: 14),
-                _buildSecurityRow('Chip Authenticity', 'Passive Auth (ICAO 9303 SOD Validated)', true),
-                _buildSecurityRow('Document Signer (DS)', 'HM Passport Office (UK CSCA Anchor)', true),
+                _buildSecurityRow(
+                  'Chip Authenticity',
+                  chipAuthText,
+                  chipAuthSuccess,
+                  statusColor: chipAuthColor,
+                  customIcon: chipAuthIcon,
+                ),
+                _buildSecurityRow(
+                  'Document Signer (DS)',
+                  dsText,
+                  dsSuccess,
+                  statusColor: dsColor,
+                  customIcon: dsIcon,
+                ),
                 _buildSecurityRow(
                   'Facial Liveness',
                   'Simulasi: lolos (mode: SIMULATED)',

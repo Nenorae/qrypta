@@ -2,20 +2,37 @@
 
 import 'dart:convert';
 import 'dart:developer' as developer;
+import 'dart:typed_data';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:qrypta/src/core/data/models/actor_ref.dart';
 import 'package:qrypta/src/core/data/models/btid_credential_model.dart';
 import 'package:qrypta/src/core/data/models/holder_profile.dart';
 import 'package:qrypta/src/core/services/identity/btid_issuance_service.dart';
+import 'package:qrypta/src/features/authentication/data/nfc/passport_photo_storage_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const String _btidBoxName = 'btid_credential_box';
 const String _btidStorageKey = 'active_btid_credential';
 
+final passportPhotoStorageProvider = Provider<PassportPhotoStorageService>((ref) {
+  return PassportPhotoStorageService();
+});
+
 final btidCredentialProvider =
     StateNotifierProvider<BtidCredentialNotifier, BtidCredentialModel?>((ref) {
-  return BtidCredentialNotifier();
+  return BtidCredentialNotifier(
+    photoStorage: ref.watch(passportPhotoStorageProvider),
+  );
+});
+
+/// Memuat foto wajah chip paspor (DG2) dari vault lokal terenkripsi AES-256-GCM.
+/// Selalu mengembalikan `null` bila belum ada kredensial atau belum ada foto tersimpan.
+final localPassportPhotoProvider = FutureProvider<Uint8List?>((ref) async {
+  final cred = ref.watch(btidCredentialProvider);
+  if (cred == null) return null;
+  final storage = ref.watch(passportPhotoStorageProvider);
+  return storage.loadPhoto();
 });
 
 final btidIssuanceServiceProvider = Provider<BtidIssuanceService>((ref) {
@@ -45,9 +62,13 @@ final holderProfileProvider = Provider<HolderProfile?>((ref) {
 });
 
 class BtidCredentialNotifier extends StateNotifier<BtidCredentialModel?> {
+  final PassportPhotoStorageService _photoStorage;
   String? _lastStorageError;
 
-  BtidCredentialNotifier() : super(null) {
+  BtidCredentialNotifier({
+    PassportPhotoStorageService? photoStorage,
+  })  : _photoStorage = photoStorage ?? PassportPhotoStorageService(),
+        super(null) {
     loadCredential();
   }
 
@@ -125,9 +146,27 @@ class BtidCredentialNotifier extends StateNotifier<BtidCredentialModel?> {
     try {
       if (Hive.isBoxOpen(_btidBoxName)) {
         await Hive.box(_btidBoxName).delete(_btidStorageKey);
+      } else {
+        final box = await Hive.openBox(_btidBoxName);
+        await box.delete(_btidStorageKey);
       }
     } on Object catch (e) {
       developer.log('Hive clearCredential failed: $e', name: 'BtidProvider');
+      _lastStorageError = e.toString();
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_btidStorageKey);
+    } on Object catch (e) {
+      developer.log('SharedPreferences clearCredential failed: $e', name: 'BtidProvider');
+      _lastStorageError = e.toString();
+    }
+
+    try {
+      await _photoStorage.deletePhoto();
+    } on Object catch (e) {
+      developer.log('PassportPhotoStorage deletePhoto failed: $e', name: 'BtidProvider');
       _lastStorageError = e.toString();
     }
   }

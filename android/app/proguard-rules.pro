@@ -13,3 +13,11 @@
 -keep interface com.google.mlkit.vision.text.** { *; }
 -keep class com.google.android.gms.vision.** { *; }
 
+# Keep Gemalto OpenJPEG JNI bridge classes/methods from R8 stripping
+-keep class com.gemalto.jp2.** { *; }
+-keepclasseswithmembernames class com.gemalto.jp2.** {
+    native <methods>;
+}
+-keepclassmembers class * extends com.gemalto.jp2.JP2Decoder { *; }
+
+

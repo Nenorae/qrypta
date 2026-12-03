@@ -2,6 +2,67 @@
 
 import 'package:qrypta/src/core/config/app_config.dart';
 
+/// Ringkasan metadata Passive Authentication & PKI non-PII yang disimpan bersama kredensial BTID (K-1 / K-4).
+class PassportAuthSummary {
+  final String issuingCountry;
+  final String paStatus;
+  final String dscSerial;
+  final String? cscaCountry;
+  final String? dscSubject;
+  final bool dg1Matched;
+  final bool dg2Matched;
+
+  const PassportAuthSummary({
+    required this.issuingCountry,
+    required this.paStatus,
+    required this.dscSerial,
+    this.cscaCountry,
+    this.dscSubject,
+    this.dg1Matched = false,
+    this.dg2Matched = false,
+  });
+
+  bool get isGenuine => paStatus == 'genuine';
+  bool get isUnverifiedNoTrustAnchor => paStatus == 'unverifiedNoTrustAnchor';
+
+  String get displayAuthorityLabel {
+    if (isGenuine) {
+      final anchor = (cscaCountry != null && cscaCountry!.trim().isNotEmpty)
+          ? cscaCountry!.trim()
+          : '$issuingCountry CSCA';
+      return '$anchor (DSC Valid)';
+    }
+    if (isUnverifiedNoTrustAnchor) {
+      return '$issuingCountry · UNVERIFIED_NO_TRUST_ANCHOR (DSC Valid)';
+    }
+    return '$issuingCountry · $paStatus';
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'issuingCountry': issuingCountry,
+      'paStatus': paStatus,
+      'dscSerial': dscSerial,
+      if (cscaCountry != null) 'cscaCountry': cscaCountry,
+      if (dscSubject != null) 'dscSubject': dscSubject,
+      'dg1Matched': dg1Matched,
+      'dg2Matched': dg2Matched,
+    };
+  }
+
+  factory PassportAuthSummary.fromJson(Map<String, dynamic> json) {
+    return PassportAuthSummary(
+      issuingCountry: json['issuingCountry']?.toString() ?? '',
+      paStatus: json['paStatus']?.toString() ?? 'unknown',
+      dscSerial: json['dscSerial']?.toString() ?? 'N/A',
+      cscaCountry: json['cscaCountry']?.toString(),
+      dscSubject: json['dscSubject']?.toString(),
+      dg1Matched: json['dg1Matched'] == true,
+      dg2Matched: json['dg2Matched'] == true,
+    );
+  }
+}
+
 class BtidCredentialModel {
   final String btidNumber;
   final String fullName;
@@ -20,6 +81,7 @@ class BtidCredentialModel {
   final String? anchorTxHash;
   final String immigrationSource;
   final Map<String, dynamic> liveness;
+  final PassportAuthSummary? passportAuthSummary;
 
   const BtidCredentialModel({
     required this.btidNumber,
@@ -42,6 +104,7 @@ class BtidCredentialModel {
       'mode': 'SIMULATED',
       'verified': false,
     },
+    this.passportAuthSummary,
   });
 
   bool get isLevyPaid => levyStatus.toLowerCase() == 'paid';
@@ -76,6 +139,7 @@ class BtidCredentialModel {
     String? anchorTxHash,
     String? immigrationSource,
     Map<String, dynamic>? liveness,
+    PassportAuthSummary? passportAuthSummary,
   }) {
     return BtidCredentialModel(
       btidNumber: btidNumber ?? this.btidNumber,
@@ -95,6 +159,7 @@ class BtidCredentialModel {
       anchorTxHash: anchorTxHash ?? this.anchorTxHash,
       immigrationSource: immigrationSource ?? this.immigrationSource,
       liveness: liveness ?? this.liveness,
+      passportAuthSummary: passportAuthSummary ?? this.passportAuthSummary,
     );
   }
 
@@ -117,6 +182,8 @@ class BtidCredentialModel {
       'anchorTxHash': anchorTxHash,
       'immigrationSource': immigrationSource,
       'liveness': liveness,
+      if (passportAuthSummary != null)
+        'passportAuthSummary': passportAuthSummary!.toJson(),
     };
   }
 
@@ -161,6 +228,11 @@ class BtidCredentialModel {
       };
     }
 
+    final authSummaryRaw = json['passportAuthSummary'];
+    final PassportAuthSummary? parsedAuthSummary = authSummaryRaw is Map
+        ? PassportAuthSummary.fromJson(Map<String, dynamic>.from(authSummaryRaw))
+        : null;
+
     return BtidCredentialModel(
       btidNumber: btid,
       fullName: fullName,
@@ -181,6 +253,7 @@ class BtidCredentialModel {
       anchorTxHash: json['anchorTxHash'] as String?,
       immigrationSource: json['immigrationSource'] as String? ?? 'self_declared',
       liveness: parsedLiveness,
+      passportAuthSummary: parsedAuthSummary,
     );
   }
 }

@@ -96,6 +96,15 @@ class NfcBacFailed extends AppFailure {
   const NfcBacFailed(super.message);
 }
 
+/// Chip e-Paspor mewajibkan Supplemental Access Control / PACE (Phase 8.1).
+class NfcPaceRequired extends AppFailure {
+  final String protocol;
+  const NfcPaceRequired(super.message, {this.protocol = 'PACE/SAC'});
+
+  @override
+  String toString() => 'NfcPaceRequired(protocol: $protocol): $message';
+}
+
 /// Data MRZ pada chip (DG1) berbeda dengan hasil pemindaian kamera OCR (Phase 8.1 #3).
 class NfcDataMismatch extends AppFailure {
   final String cameraDocumentNumber;

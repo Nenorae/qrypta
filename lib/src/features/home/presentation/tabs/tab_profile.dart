@@ -1,8 +1,10 @@
 // lib/src/features/home/presentation/tabs/tab_profile.dart
 
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qrypta/src/core/config/blockchain_config.dart';
+import 'package:qrypta/src/core/data/models/btid_credential_model.dart';
 import 'package:qrypta/src/features/authentication/presentation/providers/btid_provider.dart';
 import 'package:qrypta/src/features/profile/presentation/widgets/security_group.dart';
 import 'package:qrypta/src/features/transaction/logic/payment_controller.dart';
@@ -25,6 +27,7 @@ class _TabProfileState extends ConsumerState<TabProfile> {
   @override
   Widget build(BuildContext context) {
     final btidCred = ref.watch(btidCredentialProvider);
+    final profilePhotoBytes = ref.watch(localPassportPhotoProvider).valueOrNull;
     final fullName = (btidCred?.fullName.isNotEmpty == true) ? btidCred!.fullName : 'Guest Traveler';
     final btidNumber = (btidCred?.btidNumber.isNotEmpty == true) ? btidCred!.btidNumber : 'Belum terdaftar';
     final nationality = btidCred?.nationality ?? '-';
@@ -49,7 +52,14 @@ class _TabProfileState extends ConsumerState<TabProfile> {
           padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
           children: [
             // 1. Traveler Identity Header
-            _buildProfileHeader(fullName, btidNumber, nationality),
+            _buildProfileHeader(
+              context,
+              fullName,
+              btidNumber,
+              nationality,
+              profilePhotoBytes,
+              btidCred,
+            ),
             const SizedBox(height: 18),
 
             // 2. Trust & Privacy Hub
@@ -119,10 +129,12 @@ class _TabProfileState extends ConsumerState<TabProfile> {
             _buildTile(
               icon: Icons.directions_car_rounded,
               title: 'Driving Credential Status',
-              subtitle: 'Category B International Driving Permit (Valid)',
-              badge: 'Valid',
-              badgeColor: const Color(0xFF34D399),
-              onTap: () => _showDrivingDetails(context),
+              subtitle: btidCred != null
+                  ? 'International Driving Permit required (${btidCred.nationality})'
+                  : 'International Driving Permit required for vehicle rental',
+              badge: 'IDP Info',
+              badgeColor: const Color(0xFF94A3B8),
+              onTap: () => _showDrivingDetails(context, nationality),
             ),
             const SizedBox(height: 20),
 
@@ -166,7 +178,41 @@ class _TabProfileState extends ConsumerState<TabProfile> {
     );
   }
 
-  Widget _buildProfileHeader(String fullName, String btidNumber, String nationality) {
+  Widget _buildProfileHeader(
+    BuildContext context,
+    String fullName,
+    String btidNumber,
+    String nationality,
+    Uint8List? profilePhotoBytes,
+    BtidCredentialModel? btidCred,
+  ) {
+    final flag = _countryFlagEmoji(nationality);
+    final summary = btidCred?.passportAuthSummary;
+    final String statusBadgeText;
+    final Color statusBadgeColor;
+    final Color statusBgColor;
+
+    if (btidCred == null) {
+      statusBadgeText = 'GUEST · NO ACTIVE CREDENTIAL';
+      statusBadgeColor = const Color(0xFF94A3B8);
+      statusBgColor = const Color(0xFF1E293B);
+    } else if (summary?.isGenuine == true) {
+      statusBadgeText = 'PASSPORT AUTHENTICATED · CSCA VERIFIED';
+      statusBadgeColor = const Color(0xFF34D399);
+      statusBgColor = const Color(0xFF065F46).withValues(alpha: 0.4);
+    } else if (summary?.isUnverifiedNoTrustAnchor == true) {
+      statusBadgeText = 'CHIP AUTHENTICATED · UNVERIFIED TRUST ANCHOR';
+      statusBadgeColor = const Color(0xFFF59E0B);
+      statusBgColor = const Color(0xFF78350F).withValues(alpha: 0.35);
+    } else {
+      statusBadgeText = 'BTID ACTIVE · ${btidCred.nationality}';
+      statusBadgeColor = const Color(0xFF2DD4BF);
+      statusBgColor = const Color(0xFF0F766E).withValues(alpha: 0.35);
+    }
+
+    final bool hasPhoto =
+        profilePhotoBytes != null && profilePhotoBytes.isNotEmpty;
+
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
@@ -176,16 +222,75 @@ class _TabProfileState extends ConsumerState<TabProfile> {
       ),
       child: Row(
         children: [
-          Container(
-            width: 56,
-            height: 56,
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF0F766E), Color(0xFF2DD4BF)],
-              ),
+          Tooltip(
+            message: hasPhoto
+                ? 'Foto Chip Paspor (Terenkripsi Lokal)'
+                : 'Belum ada foto chip paspor lokal',
+            child: InkWell(
+              onTap: hasPhoto
+                  ? () => _showPhotoPreviewDialog(context, profilePhotoBytes)
+                  : null,
               borderRadius: BorderRadius.circular(16),
+              child: Stack(
+                children: [
+                  Container(
+                    width: 56,
+                    height: 56,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [Color(0xFF0F766E), Color(0xFF2DD4BF)],
+                      ),
+                      borderRadius: BorderRadius.circular(16),
+                      border: hasPhoto
+                          ? Border.all(
+                              color: const Color(0xFF2DD4BF).withValues(alpha: 0.7),
+                              width: 1.5,
+                            )
+                          : null,
+                    ),
+                    child: hasPhoto
+                        ? ClipRRect(
+                            borderRadius: BorderRadius.circular(14.5),
+                            child: Image.memory(
+                              profilePhotoBytes,
+                              width: 56,
+                              height: 56,
+                              fit: BoxFit.cover,
+                              errorBuilder: (context, error, stackTrace) =>
+                                  const Icon(
+                                Icons.person_rounded,
+                                color: Colors.white,
+                                size: 30,
+                              ),
+                            ),
+                          )
+                        : const Icon(
+                            Icons.person_rounded,
+                            color: Colors.white,
+                            size: 30,
+                          ),
+                  ),
+                  if (hasPhoto)
+                    Positioned(
+                      right: -1,
+                      bottom: -1,
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0A0F1D),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: const Color(0xFF2DD4BF)),
+                        ),
+                        child: const Icon(
+                          Icons.lock_rounded,
+                          color: Color(0xFF2DD4BF),
+                          size: 10,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
-            child: const Icon(Icons.person_rounded, color: Colors.white, size: 30),
           ),
           const SizedBox(width: 14),
           Expanded(
@@ -194,16 +299,20 @@ class _TabProfileState extends ConsumerState<TabProfile> {
               children: [
                 Row(
                   children: [
-                    Text(
-                      fullName,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 17,
-                        fontWeight: FontWeight.bold,
+                    Flexible(
+                      child: Text(
+                        fullName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                     const SizedBox(width: 6),
-                    const Text('🇬🇧', style: TextStyle(fontSize: 16)),
+                    Text(flag, style: const TextStyle(fontSize: 16)),
                   ],
                 ),
                 const SizedBox(height: 2),
@@ -220,25 +329,145 @@ class _TabProfileState extends ConsumerState<TabProfile> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF065F46).withValues(alpha: 0.4),
+                    color: statusBgColor,
                     borderRadius: BorderRadius.circular(12),
                   ),
-                  child: const Text(
-                    'VERIFIED VISITOR • PASSPORT AUTHENTICATED',
+                  child: Text(
+                    statusBadgeText,
                     style: TextStyle(
-                      color: Color(0xFF34D399),
+                      color: statusBadgeColor,
                       fontSize: 9,
                       fontWeight: FontWeight.bold,
                       letterSpacing: 0.6,
                     ),
                   ),
                 ),
+                if (hasPhoto) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Foto Chip Paspor (Terenkripsi Lokal)',
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.55),
+                      fontSize: 10,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
         ],
       ),
     );
+  }
+
+  void _showPhotoPreviewDialog(BuildContext context, Uint8List photoBytes) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color(0xFF111827),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Foto Chip Paspor (Terenkripsi Lokal)',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Image.memory(
+                  photoBytes,
+                  width: 220,
+                  height: 280,
+                  fit: BoxFit.contain,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'Disimpan lokal dengan AES-256-GCM · Tidak pernah dikirim ke server (R9)',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+              ),
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text(
+                  'Close',
+                  style: TextStyle(color: Color(0xFF2DD4BF)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  static const Map<String, String> _alpha3ToAlpha2 = {
+    'IDN': 'ID',
+    'GBR': 'GB',
+    'AUS': 'AU',
+    'SGP': 'SG',
+    'USA': 'US',
+    'MYS': 'MY',
+    'JPN': 'JP',
+    'KOR': 'KR',
+    'CHN': 'CN',
+    'IND': 'IN',
+    'DEU': 'DE',
+    'FRA': 'FR',
+    'NLD': 'NL',
+    'NZL': 'NZ',
+    'CAN': 'CA',
+    'THA': 'TH',
+    'PHL': 'PH',
+    'VNM': 'VN',
+    'ESP': 'ES',
+    'ITA': 'IT',
+    'CHE': 'CH',
+    'ARE': 'AE',
+    'SAU': 'SA',
+    'BRA': 'BR',
+    'ZAF': 'ZA',
+    'TWN': 'TW',
+    'HKG': 'HK',
+    'TUR': 'TR',
+    'RUS': 'RU',
+    'SWE': 'SE',
+    'NOR': 'NO',
+    'DNK': 'DK',
+    'FIN': 'FI',
+    'IRL': 'IE',
+    'PRT': 'PT',
+    'POL': 'PL',
+    'AUT': 'AT',
+    'BEL': 'BE',
+  };
+
+  static String _countryFlagEmoji(String code) {
+    final normalized = code.trim().toUpperCase();
+    if (normalized == 'UTO') return '🏳️';
+    final alpha2 = normalized.length == 2
+        ? normalized
+        : _alpha3ToAlpha2[normalized];
+    if (alpha2 == null || alpha2.length != 2) return '🌍';
+    final int first = alpha2.codeUnitAt(0);
+    final int second = alpha2.codeUnitAt(1);
+    if (first < 0x41 || first > 0x5A || second < 0x41 || second > 0x5A) {
+      return '🌍';
+    }
+    return String.fromCharCodes([
+      0x1F1E6 + (first - 0x41),
+      0x1F1E6 + (second - 0x41),
+    ]);
   }
 
   Widget _buildSectionHeader(String title) {
@@ -403,7 +632,11 @@ class _TabProfileState extends ConsumerState<TabProfile> {
     );
   }
 
-  void _showDrivingDetails(BuildContext context) {
+  void _showDrivingDetails(BuildContext context, String nationality) {
+    final countryDisplay = nationality.trim().isNotEmpty && nationality != '-'
+        ? nationality.trim().toUpperCase()
+        : 'Passport Issuing Country';
+
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
@@ -419,12 +652,21 @@ class _TabProfileState extends ConsumerState<TabProfile> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
-          children: const [
-            Text('License Category: Class B (Motor Vehicle & Scooter)', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
-            SizedBox(height: 6),
-            Text('Issuing Country: United Kingdom (DVLA)', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12)),
-            SizedBox(height: 6),
-            Text('Status: Accredited for Bali Scooter & Car Rental (Polda Bali Compliant)', style: TextStyle(color: Color(0xFF34D399), fontSize: 12, fontWeight: FontWeight.bold)),
+          children: [
+            const Text(
+              'Requirement: Valid International Driving Permit (IDP)',
+              style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Holder Nationality: $countryDisplay',
+              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Status: BTID is not a driving permit. Carry an official IDP matching your home license alongside BTID when renting vehicles in Bali.',
+              style: TextStyle(color: Color(0xFFFBBF24), fontSize: 12, fontWeight: FontWeight.w500),
+            ),
           ],
         ),
         actions: [

@@ -1,5 +1,6 @@
 // lib/src/features/authentication/presentation/widgets/passport_flow/liveness_step_view.dart
 
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:qrypta/src/core/config/theme/app_colors.dart';
 
@@ -9,6 +10,7 @@ class LivenessStepView extends StatelessWidget {
   final bool livenessComplete;
   final String currentStageMessage;
   final VoidCallback? onIssueTouristId;
+  final Uint8List? passportPhotoBytes;
 
   const LivenessStepView({
     super.key,
@@ -16,6 +18,7 @@ class LivenessStepView extends StatelessWidget {
     required this.livenessComplete,
     required this.currentStageMessage,
     required this.onIssueTouristId,
+    this.passportPhotoBytes,
   });
 
   @override
@@ -82,68 +85,78 @@ class LivenessStepView extends StatelessWidget {
           ),
           const SizedBox(height: 20),
 
-          // Circular Camera Viewfinder
+          // Circular Camera Viewfinder + Referensi Foto Chip Paspor (DG2)
           Center(
-            child: Stack(
-              alignment: Alignment.center,
+            child: Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 14,
+              runSpacing: 12,
               children: [
-                RotationTransition(
-                  turns: radarAnimation,
-                  child: Container(
-                    width: 190,
-                    height: 190,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: livenessComplete
-                            ? const Color(0xFFF59E0B)
-                            : const Color(0xFF8B5CF6),
-                        width: 3,
+                Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    RotationTransition(
+                      turns: radarAnimation,
+                      child: Container(
+                        width: 174,
+                        height: 174,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: livenessComplete
+                                ? const Color(0xFFF59E0B)
+                                : const Color(0xFF8B5CF6),
+                            width: 3,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                ),
-                Container(
-                  width: 170,
-                  height: 170,
-                  decoration: const BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: Color(0xFF0C1322),
-                  ),
-                  child: ClipOval(
-                    child: Center(
-                      child: Icon(
-                        livenessComplete
-                            ? Icons.check_circle_outline_rounded
-                            : Icons.face_rounded,
-                        size: 90,
-                        color: livenessComplete
-                            ? const Color(0xFFF59E0B)
-                            : const Color(0xFFA78BFA),
+                    Container(
+                      width: 154,
+                      height: 154,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Color(0xFF0C1322),
+                      ),
+                      child: ClipOval(
+                        child: Center(
+                          child: Icon(
+                            livenessComplete
+                                ? Icons.check_circle_outline_rounded
+                                : Icons.face_rounded,
+                            size: 82,
+                            color: livenessComplete
+                                ? const Color(0xFFF59E0B)
+                                : const Color(0xFFA78BFA),
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                ),
-                // Floating SIMULASI badge across the viewfinder
-                Positioned(
-                  bottom: 8,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF59E0B).withValues(alpha: 0.9),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Text(
-                      'SIMULASI',
-                      style: TextStyle(
-                        color: Color(0xFF080D1A),
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 1.0,
+                    // Floating SIMULASI badge across the viewfinder
+                    Positioned(
+                      bottom: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF59E0B).withValues(alpha: 0.9),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Text(
+                          'SIMULASI',
+                          style: TextStyle(
+                            color: Color(0xFF080D1A),
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1.0,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
+                if (passportPhotoBytes != null && passportPhotoBytes!.isNotEmpty)
+                  _buildDg2ReferenceThumbnail(passportPhotoBytes!),
               ],
             ),
           ),
@@ -268,6 +281,46 @@ class LivenessStepView extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDg2ReferenceThumbnail(Uint8List photoBytes) {
+    return Container(
+      key: const Key('liveness_dg2_reference_card'),
+      width: 92,
+      padding: const EdgeInsets.all(6),
+      decoration: BoxDecoration(
+        color: const Color(0xFF131D2D),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: const Color(0xFF2DD4BF).withValues(alpha: 0.5),
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.memory(
+              photoBytes,
+              width: 72,
+              height: 92,
+              fit: BoxFit.cover,
+            ),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Foto Chip Paspor (DG2)',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: Color(0xFF2DD4BF),
+              fontSize: 9,
+              fontWeight: FontWeight.bold,
+              height: 1.2,
+            ),
+          ),
         ],
       ),
     );

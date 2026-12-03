@@ -1,7 +1,6 @@
 // lib/src/features/authentication/data/nfc/iso_dep_transceiver.dart
 
 import 'dart:async';
-import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:nfc_manager/nfc_manager.dart';
 import 'package:nfc_manager/nfc_manager_android.dart';
@@ -20,6 +19,9 @@ abstract class IsoDepTransceiver {
 
   /// Apakah transceiver saat ini dalam status terhubung aktif.
   bool get isConnected;
+
+  /// Ukuran chunk payload maksimum yang aman untuk sekali READ BINARY (dengan margin Secure Messaging).
+  Future<int> getMaxChunkSize() async => 128;
 }
 
 /// Implementasi transceiver ISO-DEP berbasis driver perangkat native (Android/iOS via nfc_manager).
@@ -82,6 +84,22 @@ class NfcManagerIsoDepTransceiver implements IsoDepTransceiver {
   Future<void> close() async {
     _closed = true;
   }
+
+  @override
+  Future<int> getMaxChunkSize() async {
+    if (_closed || _isoDepAndroid == null) return 128;
+    try {
+      final maxLen = await _isoDepAndroid.getMaxTransceiveLength();
+      // Sisihkan margin ~36 byte untuk overhead APDU & Secure Messaging (DO'87/DO'99/DO'8E + SW1-SW2)
+      final usable = maxLen - 36;
+      if (usable < 32) return 32;
+      if (usable > 224) return 224;
+      return usable;
+    } on Object catch (e) {
+      if (e is AppFailure) rethrow;
+      return 128;
+    }
+  }
 }
 
 /// Handler fungsi respons APDU simulasi untuk pengujian unit dan chaos (Level L1 / L3).
@@ -94,8 +112,13 @@ class MemoryIsoDepTransceiver implements IsoDepTransceiver {
   bool _closed = false;
   bool _simulateTagLossOnNextCall = false;
   int _timeoutMs = 5000;
+  final int _maxChunkSize;
 
-  MemoryIsoDepTransceiver({Map<String, Uint8List>? scriptedResponses, ApduHandler? customHandler}) {
+  MemoryIsoDepTransceiver({
+    Map<String, Uint8List>? scriptedResponses,
+    ApduHandler? customHandler,
+    int maxChunkSize = 128,
+  }) : _maxChunkSize = maxChunkSize {
     if (scriptedResponses != null) {
       _scriptedResponses.addAll(scriptedResponses);
     }
@@ -143,8 +166,13 @@ class MemoryIsoDepTransceiver implements IsoDepTransceiver {
     _timeoutMs = timeoutMs;
   }
 
+  int get timeoutMs => _timeoutMs;
+
   @override
   Future<void> close() async {
     _closed = true;
   }
+
+  @override
+  Future<int> getMaxChunkSize() async => _maxChunkSize;
 }

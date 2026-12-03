@@ -145,19 +145,42 @@ class ConfigValidator {
 
     // Staging and Prod strict checks (Golden Rule R5)
     if (isNonDev) {
-      if (!nonDevRequiredSchemes.contains(scheme)) {
+      final host = uri.host.toLowerCase();
+      final isWireguardEncrypted = _isTailscaleHost(host);
+
+      if (!nonDevRequiredSchemes.contains(scheme) && !isWireguardEncrypted) {
         errors.add(
           "Golden Rule R5 Violation: $fieldName pada staging/prod wajib menggunakan skema aman (${nonDevRequiredSchemes.join('/')}). Diterima: '$scheme'.",
         );
       }
 
-      final host = uri.host.toLowerCase();
       if (_isForbiddenHostInNonDev(host)) {
         errors.add(
           "Golden Rule R5 Violation: $fieldName pada staging/prod dilarang menggunakan alamat loopback/emulator ('$host'). Wajib domain publik atau staging terisolasi.",
         );
       }
     }
+  }
+
+  static bool _isTailscaleHost(String host) {
+    final cleanHost = host.startsWith('[') && host.endsWith(']')
+        ? host.substring(1, host.length - 1)
+        : host;
+
+    // Tailscale IPv4: 100.64.0.0/10 (CGNAT RFC 6598)
+    final parts = cleanHost.split('.');
+    if (parts.length == 4) {
+      final first = int.tryParse(parts[0]);
+      final second = int.tryParse(parts[1]);
+      if (first == 100 && second != null && second >= 64 && second <= 127) {
+        return true;
+      }
+    }
+    // Tailscale IPv6: fd7a:115c:a1e0::/48
+    if (cleanHost.toLowerCase().startsWith('fd7a:115c:a1e0:')) {
+      return true;
+    }
+    return false;
   }
 
   static bool _isForbiddenHostInNonDev(String host) {

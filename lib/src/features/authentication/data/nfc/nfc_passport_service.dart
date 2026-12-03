@@ -10,8 +10,10 @@ import 'package:qrypta/src/core/utils/mrz_parser.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/apdu_service.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/bac_crypto.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/csca_trust_store.dart';
+import 'package:qrypta/src/features/authentication/data/nfc/dg2_parser.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/iso_dep_transceiver.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/passive_auth_service.dart';
+import 'package:qrypta/src/features/authentication/data/nfc/passport_image_decoder.dart';
 import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_models.dart';
 
 /// Callback untuk memantau kemajuan pembacaan chip NFC secara riil (Phase 8.1 #5).
@@ -20,14 +22,15 @@ typedef NfcProgressCallback = void Function(NfcReadStage stage, String message);
 /// Service orkestrasi pembacaan chip e-Passport NFC dan Passive Authentication (Phase 8).
 class NfcPassportService {
   final PassiveAuthService _passiveAuthService;
-  final CscaTrustStore _trustStore;
+  final PassportImageDecoder _imageDecoder;
 
   NfcPassportService({
     PassiveAuthService? passiveAuthService,
     CscaTrustStore? trustStore,
-  })  : _trustStore = trustStore ?? CscaTrustStore(),
-        _passiveAuthService = passiveAuthService ??
-            PassiveAuthService(trustStore: trustStore ?? CscaTrustStore());
+    PassportImageDecoder? imageDecoder,
+  })  : _passiveAuthService = passiveAuthService ??
+            PassiveAuthService(trustStore: trustStore ?? CscaTrustStore()),
+        _imageDecoder = imageDecoder ?? PassportImageDecoder();
 
   /// Memeriksa ketersediaan dan status hardware NFC pada perangkat fisik (Phase 8.1 #1).
   Future<NfcAvailability> checkHardwareAvailability() async {
@@ -47,25 +50,57 @@ class NfcPassportService {
   }) async {
     final stopwatch = Stopwatch()..start();
 
-    // 1. Verifikasi koneksi fisik transceiver
+    // 1. Verifikasi koneksi fisik transceiver & timeout
     onProgress?.call(NfcReadStage.checkingHardware, 'Connecting to passport contactless antenna...');
     if (!transceiver.isConnected) {
       throw const NfcTagLost('Transceiver paspor tidak terhubung');
     }
+    await transceiver.setTimeout(5000);
+
+    // Deteksi keberadaan profil PACE (SAC) pada EF.CardAccess (ICAO Doc 9303 Part 11)
+    PaceInfo? paceInfo;
+    try {
+      paceInfo = await ApduService.detectPaceSupport(transceiver);
+    } on Object {
+      paceInfo = null;
+    }
 
     // 2. Select Application ICAO (AID: A0000002471001)
     onProgress?.call(NfcReadStage.establishingSecureChannel, 'Selecting ICAO ePassport application...');
-    await ApduService.selectPassportApplication(transceiver);
+    try {
+      await ApduService.selectPassportApplication(transceiver);
+    } on NfcApduException {
+      if (paceInfo != null && paceInfo.paceSupported) {
+        throw NfcPaceRequired(
+          'Chip paspor memproteksi aplikasi ICAO dengan ${paceInfo.protocolDescription}. '
+          'Aplikasi ini mewajibkan kanal PACE (SAC) dan menolak BAC standar.',
+          protocol: paceInfo.protocolDescription,
+        );
+      }
+      rethrow;
+    }
 
     // 3. Negosiasi BAC (Basic Access Control)
-    onProgress?.call(NfcReadStage.establishingSecureChannel, 'Establishing secure channel (BAC/PACE)...');
-    final rndIcc = await ApduService.getChallenge(transceiver);
+    onProgress?.call(NfcReadStage.establishingSecureChannel, 'Establishing secure channel (BAC)...');
+    Uint8List rndIcc;
+    try {
+      rndIcc = await ApduService.getChallenge(transceiver);
+    } on NfcApduException catch (e) {
+      if (paceInfo != null && paceInfo.paceSupported) {
+        throw NfcPaceRequired(
+          'Perintah GET CHALLENGE ditolak oleh chip paspor (Status ${e.sw1?.toRadixString(16)}). '
+          'Chip paspor mewajibkan protokol ${paceInfo.protocolDescription}.',
+          protocol: paceInfo.protocolDescription,
+        );
+      }
+      rethrow;
+    }
 
-    // Turunkan kunci Kseed, Kenc, Kmac dari MRZ hasil scan kamera (Phase 5A)
+    // Turunkan kunci Kseed, Kenc, Kmac dari MRZ hasil scan kamera (Phase 5A & ICAO Doc 9303 Part 11)
     final kseed = BacCrypto.deriveBacSeedFromMrz(
-      documentNumber: cameraMrz.documentNumber,
-      birthDate: cameraMrz.birthDateFormatted,
-      expiryDate: cameraMrz.expiryDateFormatted,
+      documentNumber: cameraMrz.rawDocumentNumber + cameraMrz.rawDocumentNumberCheckDigit,
+      birthDate: cameraMrz.rawBirthDate + cameraMrz.rawBirthDateCheckDigit,
+      expiryDate: cameraMrz.rawExpiryDate + cameraMrz.rawExpiryDateCheckDigit,
     );
     final kenc = BacCrypto.deriveBacKey(kseed, 1);
     final kmac = BacCrypto.deriveBacKey(kseed, 2);
@@ -89,11 +124,25 @@ class NfcPassportService {
       kIfd: kIfd,
     );
 
-    final cardCryptogram = await ApduService.externalAuthenticate(transceiver, authData);
+    Uint8List cardCryptogram;
+    try {
+      cardCryptogram = await ApduService.externalAuthenticate(transceiver, authData);
+    } on NfcBacFailed {
+      if (paceInfo != null && paceInfo.paceSupported) {
+        throw NfcPaceRequired(
+          'Autentikasi chip paspor ditolak karena chip mewajibkan ${paceInfo.protocolDescription} '
+          'dan menonaktifkan BAC. Diperlukan autentikasi PACE dengan nomor CAN/MRZ.',
+          protocol: paceInfo.protocolDescription,
+        );
+      }
+      rethrow;
+    }
+
     final sessionKeys = BacCrypto.verifyExternalAuthenticateResponse(
       kenc: kenc,
       kmac: kmac,
       rndIfd: rndIfd,
+      kIfd: kIfd,
       responseBytes: cardCryptogram,
     );
 
@@ -104,7 +153,7 @@ class NfcPassportService {
       ApduService.fileIdEfCom,
       sessionKeys,
     );
-    final parsedEfCom = _parseEfCom(efComBytes);
+    final parsedEfCom = parseEfCom(efComBytes);
 
     // 5. Membaca DG1 (File ID 0101) - Data MRZ Chip
     onProgress?.call(NfcReadStage.readingDg1, 'Reading passport data (DG1: MRZ)...');
@@ -113,12 +162,38 @@ class NfcPassportService {
       ApduService.fileIdDg1,
       sessionKeys,
     );
-    final chipMrz = _parseDg1Mrz(dg1Bytes);
+    final chipMrz = parseDg1Mrz(dg1Bytes);
 
     // 6. VALIDASI KRITIS (Phase 8.1 #3): Cocokkan DG1 Chip dengan MRZ OCR Kamera!
     checkMrzConsistency(cameraMrz: cameraMrz, chipMrz: chipMrz);
 
-    // 7. Membaca EF.SOD (File ID 011D) - Security Object for Data
+    // 7. Membaca DG2 (File ID 0102) - Foto Wajah Biometrik Chip
+    if (!parsedEfCom.tagsPresent.contains(2)) {
+      throw const ValidationFailure(
+        'Direktori EF.COM chip paspor tidak mencantumkan Data Group 2 (foto wajah)',
+      );
+    }
+    onProgress?.call(NfcReadStage.readingDg2, 'Reading passport portrait photo (DG2)...');
+    final dg2Bytes = await ApduService.readFullElementaryFile(
+      transceiver,
+      ApduService.fileIdDg2,
+      sessionKeys,
+      onProgress: (bytesRead, totalBytes) {
+        final kbRead = (bytesRead / 1024).toStringAsFixed(1);
+        final kbTotal = (totalBytes / 1024).toStringAsFixed(1);
+        onProgress?.call(
+          NfcReadStage.readingDg2,
+          'Reading passport portrait photo (DG2): $kbRead / $kbTotal KB...',
+        );
+      },
+    );
+
+    // 8. Parsing & Dekode Foto Wajah DG2 (ISO 19794-5 + JPEG / JPEG 2000)
+    onProgress?.call(NfcReadStage.readingDg2, 'Decoding passport portrait photo (DG2)...');
+    final parsedDg2 = Dg2Parser.parse(dg2Bytes);
+    final decodedPhoto = await _imageDecoder.decode(parsedDg2);
+
+    // 9. Membaca EF.SOD (File ID 011D) - Security Object for Data
     onProgress?.call(NfcReadStage.readingEfSod, 'Reading signed security data (SOD)...');
     final efSodBytes = await ApduService.readFullElementaryFile(
       transceiver,
@@ -126,11 +201,11 @@ class NfcPassportService {
       sessionKeys,
     );
 
-    // 8. Verifikasi Kriptografis Passive Authentication (PA)
+    // 10. Verifikasi Kriptografis Passive Authentication (PA) atas DG1 & DG2
     onProgress?.call(NfcReadStage.readingEfSod, 'Cryptographically verifying SOD against ICAO PKD CSCA...');
-    final passiveAuthResult = _passiveAuthService.verifyPassiveAuthentication(
+    final passiveAuthResult = await _passiveAuthService.verifyPassiveAuthenticationAsync(
       rawSod: efSodBytes,
-      dataGroups: {1: dg1Bytes},
+      dataGroups: {1: dg1Bytes, 2: dg2Bytes},
       issuingCountry: chipMrz.nationality.isNotEmpty ? chipMrz.nationality : cameraMrz.nationality,
     );
 
@@ -141,10 +216,17 @@ class NfcPassportService {
       ldsVersion: parsedEfCom.ldsVersion,
       dataGroupsPresent: parsedEfCom.tagsPresent,
       rawDg1: dg1Bytes,
+      rawDg2: dg2Bytes,
       rawEfSod: efSodBytes,
       chipMrz: chipMrz,
       passiveAuth: passiveAuthResult,
       readDurationMs: stopwatch.elapsedMilliseconds,
+      rawFaceImageBytes: parsedDg2.rawImageBytes,
+      displayableFaceImageBytes: decodedPhoto.displayableBytes,
+      faceImageFormat: decodedPhoto.sourceFormat,
+      faceWidth: decodedPhoto.width,
+      faceHeight: decodedPhoto.height,
+      faceDecodeError: decodedPhoto.decodeError,
     );
   }
 
@@ -219,8 +301,12 @@ class NfcPassportService {
       );
     }
 
-    final cleanCamDob = cameraMrz.birthDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
-    final cleanChipDob = chipMrz.birthDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleanCamDob = cameraMrz.rawBirthDate.isNotEmpty
+        ? cameraMrz.rawBirthDate
+        : cameraMrz.birthDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleanChipDob = chipMrz.rawBirthDate.isNotEmpty
+        ? chipMrz.rawBirthDate
+        : chipMrz.birthDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
     if (cleanCamDob.isNotEmpty && cleanChipDob.isNotEmpty && cleanCamDob != cleanChipDob) {
       throw NfcDataMismatch(
         'Tanggal lahir pada chip NFC ($cleanChipDob) tidak cocok dengan kamera ($cleanCamDob)',
@@ -229,8 +315,12 @@ class NfcPassportService {
       );
     }
 
-    final cleanCamExp = cameraMrz.expiryDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
-    final cleanChipExp = chipMrz.expiryDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleanCamExp = cameraMrz.rawExpiryDate.isNotEmpty
+        ? cameraMrz.rawExpiryDate
+        : cameraMrz.expiryDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleanChipExp = chipMrz.rawExpiryDate.isNotEmpty
+        ? chipMrz.rawExpiryDate
+        : chipMrz.expiryDateFormatted.replaceAll(RegExp(r'[^0-9]'), '');
     if (cleanCamExp.isNotEmpty && cleanChipExp.isNotEmpty && cleanCamExp != cleanChipExp) {
       throw NfcDataMismatch(
         'Tanggal kedaluwarsa pada chip NFC ($cleanChipExp) tidak cocok dengan kamera ($cleanCamExp)',
@@ -240,75 +330,149 @@ class NfcPassportService {
     }
   }
 
-  /// Mem-parsing raw EF.COM (Tag 60) menjadi struktur versi LDS dan daftar tag Data Group.
-  static ({String ldsVersion, List<int> tagsPresent}) _parseEfCom(Uint8List bytes) {
-    if (bytes.length < 5 || bytes[0] != 0x60) {
-      return (ldsVersion: '1.7', tagsPresent: [1, 2, 14]);
+  /// Mem-parsing raw EF.COM (Tag 60) secara ketat menjadi versi LDS dan daftar Data Group (tanpa silent fallback).
+  static ({String ldsVersion, List<int> tagsPresent}) parseEfCom(Uint8List bytes) {
+    if (bytes.isEmpty) {
+      throw const ValidationFailure('Byte EF.COM chip paspor kosong');
     }
-    // Cari tag 5F01 (LDS Version) dan 5F36 (Tag list)
-    int idx = 2;
-    if (bytes[1] >= 0x80) {
-      idx = 2 + (bytes[1] & 0x7F);
-    }
-    String version = '1.7';
-    final List<int> tags = [];
 
-    while (idx < bytes.length - 2) {
-      final tag = bytes[idx];
-      if (tag == 0x5F && idx + 1 < bytes.length) {
-        final subtag = bytes[idx + 1];
-        final len = bytes[idx + 2];
-        if (subtag == 0x01) {
-          // LDS version (4 bytes ASCII: mis. "0107")
-          final vBytes = bytes.sublist(idx + 3, idx + 3 + len);
-          version = utf8.decode(vBytes, allowMalformed: true);
-        } else if (subtag == 0x36) {
-          // Tag list
-          for (int t = idx + 3; t < idx + 3 + len; t++) {
-            tags.add(bytes[t]);
+    final outerTlv = ApduService.parseBerTlv(bytes, 0);
+    if (outerTlv == null || outerTlv.tag != 0x60) {
+      throw const ValidationFailure('Format EF.COM chip paspor tidak valid (Tag 0x60 tidak ditemukan)');
+    }
+
+    String version = '';
+    final List<int> tags = [];
+    int idx = 0;
+    final innerBytes = outerTlv.value;
+
+    while (idx < innerBytes.length) {
+      final tlv = ApduService.parseBerTlv(innerBytes, idx);
+      if (tlv == null) {
+        throw const ValidationFailure('Struktur BER-TLV di dalam EF.COM korup atau terpotong');
+      }
+      if (tlv.tag == 0x5F01) {
+        version = utf8.decode(tlv.value, allowMalformed: false).trim();
+      } else if (tlv.tag == 0x5F36) {
+        for (final rawTagByte in tlv.value) {
+          final dgNum = _efComTagToDgNumber(rawTagByte);
+          if (dgNum != null && !tags.contains(dgNum)) {
+            tags.add(dgNum);
           }
         }
-        idx += 3 + len;
-      } else {
-        idx++;
       }
+      idx += tlv.totalLength;
     }
 
-    return (
-      ldsVersion: version.isNotEmpty ? version : '1.7',
-      tagsPresent: tags.isNotEmpty ? tags : [1, 2, 14],
-    );
+    if (version.isEmpty) {
+      throw const ValidationFailure('EF.COM chip paspor tidak memuat versi LDS (Tag 5F01)');
+    }
+    if (tags.isEmpty) {
+      throw const ValidationFailure('EF.COM chip paspor tidak memuat daftar Data Group (Tag 5F36)');
+    }
+
+    return (ldsVersion: version, tagsPresent: tags);
   }
 
-  /// Mem-parsing raw DG1 (Tag 61 -> Tag 5F1F -> 88 byte string MRZ TD3).
-  static MrzParseResult _parseDg1Mrz(Uint8List dg1Bytes) {
+  static int? _efComTagToDgNumber(int tagByte) {
+    switch (tagByte) {
+      case 0x61:
+      case 0x01:
+        return 1;
+      case 0x75:
+      case 0x02:
+        return 2;
+      case 0x63:
+      case 0x03:
+        return 3;
+      case 0x76:
+      case 0x04:
+        return 4;
+      case 0x65:
+      case 0x05:
+        return 5;
+      case 0x66:
+      case 0x06:
+        return 6;
+      case 0x67:
+      case 0x07:
+        return 7;
+      case 0x68:
+      case 0x08:
+        return 8;
+      case 0x69:
+      case 0x09:
+        return 9;
+      case 0x6A:
+      case 0x0A:
+        return 10;
+      case 0x6B:
+      case 0x0B:
+        return 11;
+      case 0x6C:
+      case 0x0C:
+        return 12;
+      case 0x6D:
+      case 0x0D:
+        return 13;
+      case 0x6E:
+      case 0x0E:
+        return 14;
+      case 0x6F:
+      case 0x0F:
+        return 15;
+      case 0x70:
+      case 0x10:
+        return 16;
+      default:
+        return null;
+    }
+  }
+
+  /// Mem-parsing raw DG1 (Tag 61 -> Tag 5F1F -> 88 byte string MRZ TD3) via BER-TLV murni.
+  static MrzParseResult parseDg1Mrz(Uint8List dg1Bytes) {
     if (dg1Bytes.isEmpty) {
       throw const ValidationFailure('Byte DG1 paspor kosong');
     }
-    // Cari teks string 88 karakter (2 baris x 44 karakter)
-    final text = utf8.decode(dg1Bytes, allowMalformed: true);
-    // Cari pattern 2 baris 44 karakter TD3
-    for (int i = 0; i <= text.length - 88; i++) {
-      final candidate = text.substring(i, i + 88);
-      if (candidate.startsWith('P') || candidate.startsWith('I') || candidate.startsWith('A')) {
-        final line1 = candidate.substring(0, 44);
-        final line2 = candidate.substring(44, 88);
-        final result = MrzParser.parse(line1, line2);
-        if (result.passportNumber.isNotEmpty) {
-          return result;
-        }
+
+    final outerTlv = ApduService.parseBerTlv(dg1Bytes, 0);
+    if (outerTlv == null || outerTlv.tag != 0x61) {
+      throw const ValidationFailure('Format EF.DG1 chip paspor tidak valid (Tag 0x61 tidak ditemukan)');
+    }
+
+    Uint8List? mrzValue;
+    int idx = 0;
+    final inner = outerTlv.value;
+    while (idx < inner.length) {
+      final tlv = ApduService.parseBerTlv(inner, idx);
+      if (tlv == null) {
+        throw const ValidationFailure('Struktur BER-TLV di dalam EF.DG1 korup atau terpotong');
       }
+      if (tlv.tag == 0x5F1F) {
+        mrzValue = tlv.value;
+        break;
+      }
+      idx += tlv.totalLength;
     }
 
-    // Fallback bila DG1 berformat TLV murni
-    if (dg1Bytes.length >= 88) {
-      final tail88 = dg1Bytes.sublist(dg1Bytes.length - 88);
-      final tailText = utf8.decode(tail88, allowMalformed: true);
-      final line1 = tailText.substring(0, 44);
-      final line2 = tailText.substring(44, 88);
-      return MrzParser.parse(line1, line2);
+    if (mrzValue == null) {
+      throw const ValidationFailure('Tag 5F1F (MRZ) tidak ditemukan di dalam EF.DG1');
+    }
+    if (mrzValue.length < 88) {
+      throw ValidationFailure(
+        'Panjang payload MRZ EF.DG1 tidak memenuhi format TD3 88 karakter (${mrzValue.length} byte)',
+      );
     }
 
-    throw const ValidationFailure('Format DG1 chip paspor tidak memuat 88-karakter MRZ TD3');
+    final String mrzText;
+    try {
+      mrzText = utf8.decode(mrzValue.sublist(0, 88), allowMalformed: false);
+    } on FormatException catch (e) {
+      throw ValidationFailure('Encoding UTF-8/ASCII payload MRZ EF.DG1 tidak valid: $e');
+    }
+
+    final line1 = mrzText.substring(0, 44);
+    final line2 = mrzText.substring(44, 88);
+    return MrzParser.parse(line1, line2, strict: true);
   }
 }
