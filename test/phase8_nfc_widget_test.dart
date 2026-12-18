@@ -798,7 +798,7 @@ class _InMemoryWidgetKeyStore implements PassportPhotoKeyStore {
   }
 }
 
-class _InMemoryAuditStorageService implements AuditStorageService {
+class _InMemoryAuditStorageService extends AuditStorageService {
   final List<AuditTransactionModel> _items = <AuditTransactionModel>[];
 
   @override

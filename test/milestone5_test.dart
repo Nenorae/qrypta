@@ -13,12 +13,37 @@ import 'package:qrypta/src/features/verification/data/policy_matrix_constants.da
 import 'fixtures/demo_merchants_fixture.dart';
 
 void main() {
+  const testPrivateKey =
+      '4c0883a69102937d6231471b3dbb6832dbca04a98113a19e6fd4f263402d6aec';
+
   group('Milestone 5 - Tourist Levy & QRIS Audit Logging Tests', () {
     test('recordLevyPaymentAudit dispatches BTID_LEVY_PAYMENT to ezsign-core and persists audit', () async {
       bool mockServerCalled = false;
       Map<String, dynamic>? dispatchedBody;
 
       final mockClient = MockClient((request) async {
+        if (request.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-m5-001',
+              'nonce': '4001',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         if (request.url.path.endsWith('/verify-identity')) {
           mockServerCalled = true;
           dispatchedBody = jsonDecode(request.body) as Map<String, dynamic>;
@@ -43,6 +68,7 @@ void main() {
         btid: 'BTID-2026-4471-0938',
         amountFormatted: 'IDR 150,000',
         walletAddress: '0x71CB05EE1b1F506fF321Da3CE92a540AC401B4D0',
+        privateKeyHex: testPrivateKey,
       );
 
       expect(mockServerCalled, isTrue);
@@ -68,6 +94,28 @@ void main() {
       Map<String, dynamic>? dispatchedBody;
 
       final mockClient = MockClient((request) async {
+        if (request.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-m5-002',
+              'nonce': '4002',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         if (request.url.path.endsWith('/verify-identity')) {
           mockServerCalled = true;
           dispatchedBody = jsonDecode(request.body) as Map<String, dynamic>;
@@ -93,6 +141,7 @@ void main() {
         merchantId: 'MCH-3311',
         amountFormatted: 'IDR 85,000',
         walletAddress: '0x71CB05EE1b1F506fF321Da3CE92a540AC401B4D0',
+        privateKeyHex: testPrivateKey,
         itemDescription: 'Specialty Coffee & Pastry',
       );
 

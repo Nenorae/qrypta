@@ -125,6 +125,21 @@ for PATTERN in "${SECRET_PATTERNS[@]}"; do
 done
 echo "   ✅ [PASS] Pemeriksaan kebocoran secret/private key assets selesai."
 
+# 7. Cek bebas domain mati/dummy, malformed WS scheme, & IP internal di biner AOT / DEX / assets
+echo ""
+echo "7. Memeriksa tidak ada domain legacy, IP internal, atau malformed WS scheme di APK..."
+LEGACY_URL_PATTERNS=("qrypta.id" "qrypta.local" "wss://https://" "ws://http://" "100.73.28.17")
+for PATTERN in "${LEGACY_URL_PATTERNS[@]}"; do
+  HIT=$(unzip -p "$APK_PATH" 'lib/*/libapp.so' '*.dex' 'assets/*' 2>/dev/null | strings | grep -F -- "$PATTERN" || true)
+  if [ -n "$HIT" ]; then
+    echo "   ❌ [FAIL] Pola URL terlarang/usang '$PATTERN' ditemukan di APK:"
+    echo "   $HIT" | head -5
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "   ✅ [PASS] '$PATTERN' tidak ada dalam APK."
+  fi
+done
+
 # Ringkasan
 echo ""
 echo "=================================================================="

@@ -134,8 +134,11 @@ void main(List<String> args) async {
   // Mengirim permintaan ke server
   stdout.writeln('\n[3/4] 🚀 Mengirim permintaan verifikasi ke server ($serverUrl)...');
   final requestPayload = {
+    'v': v ?? 1,
     'sessionId': sessionId,
     'nonce': nonce,
+    'exp': expSec,
+    'sig': sig,
     'merchantId': merchantId,
     'merchantName': merchantName,
     'merchantCategory': 'hotel',

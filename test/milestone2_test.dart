@@ -108,6 +108,28 @@ void main() {
     test('signAndSubmitConsent produces valid EVM signature and dispatches to Fastify', () async {
       bool mockServerCalled = false;
       final mockClient = MockClient((request) async {
+        if (request.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-m2-001',
+              'nonce': '1001',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         if (request.url.path.endsWith('/verify-identity')) {
           mockServerCalled = true;
           final body = jsonDecode(request.body) as Map<String, dynamic>;
@@ -170,6 +192,28 @@ void main() {
 
     test('revokeMerchantAccess successfully marks audit record as Revoked', () async {
       final mockClient = MockClient((request) async {
+        if (request.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-m2-002',
+              'nonce': '1002',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         return http.Response(
           jsonEncode({'success': true, 'status': 'ACCEPTED'}),
           202,

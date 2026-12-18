@@ -206,6 +206,28 @@ void main() {
       Map<String, dynamic>? receivedBody;
 
       final mockClient = http_testing.MockClient((req) async {
+        if (req.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-p9-001',
+              'nonce': '9001',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         if (req.url.path.endsWith('/verify-identity')) {
           receivedBody = jsonDecode(req.body) as Map<String, dynamic>;
           return http.Response(
@@ -228,6 +250,8 @@ void main() {
         btid: 'BTID-2026-7788-9900',
         fullName: 'Sarah Smith',
         walletAddress: '0x3333333333333333333333333333333333333333',
+        privateKeyHex:
+            '4c0883a69102937d6231471b3dbb6832dbca04a98113a19e6fd4f263402d6aec',
       );
 
       expect(receivedBody, isNotNull);

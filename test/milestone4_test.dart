@@ -116,6 +116,28 @@ void main() {
   group('Milestone 4 - Cryptographic Consent & Revocation Tests', () {
     http.Client createMockFastifyClient() {
       return http_testing.MockClient((req) async {
+        if (req.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-m4-001',
+              'nonce': '3001',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         if (req.url.path.contains('verify-identity')) {
           return http.Response(
             jsonEncode({

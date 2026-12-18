@@ -92,6 +92,28 @@ void main() {
       Map<String, dynamic>? receivedBody;
 
       final mockClient = http_testing.MockClient((req) async {
+        if (req.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-p4-001',
+              'nonce': '6001',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         receivedIdempotencyKey = req.headers['Idempotency-Key'];
         receivedBody = jsonDecode(req.body);
         return http.Response(
@@ -164,6 +186,28 @@ void main() {
   group('Phase 4.2: Revocation & Security Outbox (F-06)', () {
     test('Successful revocation marks record Revoked and synced', () async {
       final mockClient = http_testing.MockClient((req) async {
+        if (req.url.path.endsWith('/web3/challenge')) {
+          final expiry = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 300;
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'challengeId': 'ch-p4-002',
+              'nonce': '6002',
+              'expiryTimestamp': expiry,
+              'userHash': '0x1111111111111111111111111111111111111111111111111111111111111111',
+              'dataHash': '0x2222222222222222222222222222222222222222222222222222222222222222',
+              'guarantor': '0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73',
+              'domain': {
+                'name': 'EzSignLogging',
+                'version': '1.0.0',
+                'chainId': 1337,
+                'verifyingContract': '0x2E1f232a9439C3D459FcEca0BeEf13acc8259Dd8',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         return http.Response(
           jsonEncode({
             'success': true,
@@ -231,6 +275,7 @@ void main() {
         btid: 'BTID-2026-9901-1122',
         amountFormatted: 'IDR 150,000',
         walletAddress: '0x71CB05EE1b1F506fF321Da3CE92a540AC401B4D0',
+        privateKeyHex: testPrivateKeyHex,
       );
 
       expect(audit.status, equals('Paid'));
@@ -256,6 +301,7 @@ void main() {
         merchantId: 'MCH-9901',
         amountFormatted: 'IDR 85,000',
         walletAddress: '0x71CB05EE1b1F506fF321Da3CE92a540AC401B4D0',
+        privateKeyHex: testPrivateKeyHex,
       );
 
       expect(audit.status, equals('Paid'));
