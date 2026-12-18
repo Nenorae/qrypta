@@ -151,7 +151,7 @@ class ConfigErrorApp extends StatelessWidget {
                         SizedBox(height: 6),
                         SelectableText(
                           'flutter run --dart-define-from-file=env/dev.json\n'
-                          'flutter build apk --release --dart-define-from-file=env/staging.json',
+                          'flutter build apk --release --dart-define-from-file=env/prod.json',
                           style: TextStyle(
                             fontFamily: 'monospace',
                             color: Color(0xFF38BDF8),
