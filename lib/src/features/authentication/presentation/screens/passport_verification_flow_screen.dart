@@ -7,6 +7,7 @@ import 'package:qrypta/src/core/config/theme/app_colors.dart';
 import 'package:qrypta/src/core/data/models/btid_credential_model.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/nfc_passport_service.dart';
 import 'package:qrypta/src/features/authentication/domain/models/nfc_passport_models.dart';
 import 'package:qrypta/src/features/authentication/presentation/screens/btid_issued_screen.dart';
@@ -161,6 +162,16 @@ class _PassportVerificationFlowScreenState
         });
       },
       onSuccess: (chipData) {
+        qaLog(
+          'nfc_flow',
+          'ok',
+          ms: chipData.readDurationMs,
+          meta: {
+            'dg2Bytes': chipData.rawDg2?.length ?? 0,
+            'paStatus': chipData.passiveAuth.status.name,
+            'faceFormat': chipData.faceImageFormat,
+          },
+        );
         if (!mounted) return;
         setState(() {
           _isNfcScanning = false;
@@ -181,6 +192,11 @@ class _PassportVerificationFlowScreenState
         });
       },
       onError: (failure) {
+        qaLog(
+          'nfc_flow',
+          'error',
+          meta: {'failureType': failure.runtimeType.toString()},
+        );
         if (!mounted) return;
         setState(() {
           _isNfcScanning = false;
@@ -206,6 +222,7 @@ class _PassportVerificationFlowScreenState
           _livenessStageIndex++;
         } else {
           _livenessComplete = true;
+          qaLog('liveness_sim', 'done', meta: {'mode': 'SIMULATED'});
           timer.cancel();
         }
       });

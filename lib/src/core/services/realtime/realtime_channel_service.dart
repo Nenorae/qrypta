@@ -9,8 +9,8 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:qrypta/src/core/config/app_config.dart';
 import 'package:qrypta/src/core/data/models/consent_request_model.dart';
-import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/error/network_exception_adapter.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 
 /// Status koneksi transport real-time (Phase 7.2 #1).
 enum RealtimeConnectionStatus {
@@ -98,7 +98,7 @@ class RealtimeChannelService {
     String? httpBaseUrl,
   })  : _httpClient = httpClient ?? http.Client(),
         _socketConnector = socketConnector ?? _defaultSocketConnector,
-        _wsBaseUrl = wsBaseUrl ?? _deriveWsUrl(httpBaseUrl ?? AppConfig.ezsignUrl),
+        _wsBaseUrl = wsBaseUrl ?? deriveWsUrl(httpBaseUrl ?? AppConfig.ezsignUrl),
         _httpBaseUrl = httpBaseUrl ?? AppConfig.ezsignUrl;
 
   static Future<IRealtimeSocket> _defaultSocketConnector(Uri uri, {Map<String, dynamic>? headers}) async {
@@ -106,18 +106,51 @@ class RealtimeChannelService {
     return IoRealtimeSocket(ws);
   }
 
-  static String _deriveWsUrl(String httpUrl) {
-    if (httpUrl.isEmpty) return 'wss://staging.qrypta.local/ws/handshake';
-    if (httpUrl.startsWith('https://')) {
-      return httpUrl.replaceFirst('https://', 'wss://') + '/ws/handshake';
-    } else if (httpUrl.startsWith('http://')) {
-      return httpUrl.replaceFirst('http://', 'ws://') + '/ws/handshake';
+  /// Menurunkan URL WebSocket handshake (`/ws/handshake`) secara aman dari URL HTTP(S) API
+  /// menggunakan [Uri.tryParse] tanpa penggabungan string `wss://$httpUrl` atau fallback palsu.
+  static String deriveWsUrl(String httpUrl) {
+    final trimmed = httpUrl.trim();
+    if (trimmed.isEmpty) return '';
+
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null || !parsed.hasScheme || parsed.host.isEmpty) {
+      if (!trimmed.contains('://')) {
+        final withScheme = Uri.tryParse('https://$trimmed');
+        if (withScheme != null && withScheme.host.isNotEmpty) {
+          return _appendHandshakePath(withScheme, scheme: 'wss').toString();
+        }
+      }
+      return '';
     }
-    return 'wss://$httpUrl/ws/handshake';
+
+    final schemeLower = parsed.scheme.toLowerCase();
+    final targetScheme = (schemeLower == 'http' || schemeLower == 'ws') ? 'ws' : 'wss';
+    return _appendHandshakePath(parsed, scheme: targetScheme).toString();
+  }
+
+  static Uri _appendHandshakePath(Uri baseUri, {required String scheme}) {
+    final cleanSegments = baseUri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (cleanSegments.length < 2 ||
+        cleanSegments[cleanSegments.length - 2] != 'ws' ||
+        cleanSegments.last != 'handshake') {
+      cleanSegments.addAll(const ['ws', 'handshake']);
+    }
+    return baseUri.replace(
+      scheme: scheme,
+      pathSegments: cleanSegments,
+      query: null,
+      fragment: null,
+    );
   }
 
   /// Status koneksi saat ini.
   RealtimeConnectionStatus get status => _status;
+
+  /// Error terakhir pada kanal real-time (untuk diagnostik).
+  String? get lastError => _lastError;
+
+  /// URL WebSocket handshake hasil derivasi saat ini.
+  String get wsBaseUrl => _wsBaseUrl;
 
   /// Stream perubahan status koneksi real-time.
   Stream<RealtimeConnectionStatus> get statusStream => _statusController.stream;
@@ -136,11 +169,18 @@ class RealtimeChannelService {
   }) async {
     if (_isDisposed) return;
 
+    if (_wsBaseUrl.isEmpty) {
+      _lastError = 'EZSIGN_API_URL belum dikonfigurasi untuk koneksi WebSocket.';
+      _updateStatus(RealtimeConnectionStatus.disconnected);
+      return;
+    }
+
     final cleanWallet = walletAddress.trim().toLowerCase();
     _subscribedWallet = cleanWallet;
     _subscribedBtid = btid;
 
     _updateStatus(RealtimeConnectionStatus.connecting);
+    final wsSw = Stopwatch()..start();
 
     try {
       final queryParams = <String, String>{
@@ -158,6 +198,8 @@ class RealtimeChannelService {
 
       _updateStatus(RealtimeConnectionStatus.connected);
       _reconnectAttempts = 0;
+      wsSw.stop();
+      qaLog('ws_connect', 'ok', ms: wsSw.elapsedMilliseconds);
 
       // 1. Kirim paket handshake subscription
       final subscribePayload = jsonEncode({
@@ -182,6 +224,8 @@ class RealtimeChannelService {
       // 4. Sinkronisasi pesan tertunda yang mungkin terlewat saat offline
       await syncMissedRequests(walletAddress: cleanWallet, since: _lastSyncTimestamp);
     } on Object catch (e) {
+      wsSw.stop();
+      QaTelemetry.logError('ws_connect', e, meta: {'ms': wsSw.elapsedMilliseconds});
       developer.log('Koneksi WebSocket gagal: $e', name: _logTag);
       _scheduleReconnect();
     }
@@ -209,11 +253,13 @@ class RealtimeChannelService {
 
         // Abaikan jika permintaan telah kedaluwarsa atau duplikat
         if (request.isExpired) {
+          qaLog('ws_consent_received', 'expired', meta: {'requestId': request.requestId});
           developer.log('Permintaan consent kedaluwarsa diabaikan: ${request.requestId}', name: _logTag);
           return;
         }
 
         if (_processedRequestIds.contains(request.requestId)) {
+          qaLog('ws_consent_received', 'duplicate', meta: {'requestId': request.requestId});
           developer.log('Permintaan consent duplikat diabaikan: ${request.requestId}', name: _logTag);
           return;
         }
@@ -221,6 +267,11 @@ class RealtimeChannelService {
         _processedRequestIds.add(request.requestId);
         _lastSyncTimestamp = DateTime.now();
 
+        qaLog(
+          'ws_consent_received',
+          'ok',
+          meta: {'requestId': request.requestId, 'merchantId': request.merchantId},
+        );
         developer.log(
           'Permintaan consent real-time diterima dari ${request.merchantName} (${request.merchantId})',
           name: _logTag,
@@ -261,6 +312,11 @@ class RealtimeChannelService {
       'Menjadwalkan rekoneksi ke-$_reconnectAttempts dalam $delaySeconds detik...',
       name: _logTag,
     );
+    qaLog(
+      'ws_reconnect',
+      'scheduled',
+      meta: {'attempt': _reconnectAttempts, 'delaySec': delaySeconds},
+    );
 
     _reconnectTimer = Timer(Duration(seconds: delaySeconds), () {
       if (!_isDisposed && _subscribedWallet != null) {
@@ -300,13 +356,20 @@ class RealtimeChannelService {
     required String walletAddress,
     DateTime? since,
   }) async {
+    final trimmedBase = _httpBaseUrl.trim();
+    if (trimmedBase.isEmpty) return [];
+
     final cleanWallet = walletAddress.trim().toLowerCase();
     final queryParams = <String, String>{
       'wallet': cleanWallet,
       if (since != null) 'since': since.toUtc().toIso8601String(),
     };
 
-    final uri = Uri.parse('$_httpBaseUrl/verification/requests').replace(queryParameters: queryParams);
+    final cleanBase = trimmedBase.endsWith('/')
+        ? trimmedBase.substring(0, trimmedBase.length - 1)
+        : trimmedBase;
+    final uri = Uri.parse('$cleanBase/verification/requests').replace(queryParameters: queryParams);
+    final syncSw = Stopwatch()..start();
 
     try {
       final response = await NetworkExceptionAdapter.guard(
@@ -333,9 +396,18 @@ class RealtimeChannelService {
           }
         }
         _lastSyncTimestamp = DateTime.now();
+        syncSw.stop();
+        qaLog(
+          'ws_sync_missed',
+          'ok',
+          ms: syncSw.elapsedMilliseconds,
+          meta: {'newCount': newRequests.length, 'totalItems': items.length},
+        );
         return newRequests;
       }
     } on Object catch (e) {
+      syncSw.stop();
+      QaTelemetry.logError('ws_sync_missed', e, meta: {'ms': syncSw.elapsedMilliseconds});
       developer.log('Sinkronisasi pesan tertunda gagal: $e', name: _logTag);
       _lastError = 'Sinkronisasi pesan tertunda gagal: $e';
     }

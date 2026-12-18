@@ -58,6 +58,10 @@ class SendController extends Notifier<SendState> {
   }
 
   Future<void> send({TokenModel? token}) async {
+    if (state.isSending) {
+      developer.log('Send request ignored: another transaction is already in flight', name: 'SendController');
+      return;
+    }
     developer.log('Attempting to send ${token?.symbol ?? 'ETH'}', name: 'SendController');
     if (!_validateInput()) return;
 
@@ -99,7 +103,7 @@ class SendController extends Notifier<SendState> {
       state = state.copyWith(isSending: false, transactionHash: txHash, errorMessage: null);
       developer.log('Transaction successful, hash: $txHash', name: 'SendController');
 
-    } catch (e, s) {
+    } on Object catch (e, s) {
       state = state.copyWith(isSending: false, errorMessage: "Transaction failed: ${e.toString()}");
       developer.log('Transaction failed', name: 'SendController', error: e, stackTrace: s);
     }

@@ -1,10 +1,14 @@
 // lib/src/features/home/presentation/screens/home_screen.dart
 
+import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qrypta/src/core/config/theme/app_colors.dart';
+import 'package:qrypta/src/core/providers/realtime_providers.dart';
+import 'package:qrypta/src/core/services/realtime/realtime_channel_service.dart';
 import 'package:qrypta/src/core/widgets/network_status_banner.dart';
+import 'package:qrypta/src/features/authentication/presentation/providers/btid_provider.dart';
 import 'package:qrypta/src/features/home/logic/home_controller.dart';
 import 'package:qrypta/src/features/home/presentation/tabs/tab_explore.dart';
 import 'package:qrypta/src/features/home/presentation/tabs/tab_home.dart';
@@ -40,6 +44,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       // Inisialisasi token & audit history saat dashboard dibuka
       ref.read(tokenNotifierProvider.notifier).fetchUserTokens();
       ref.read(verificationControllerProvider.notifier).loadAuditHistory();
+      final cred = ref.read(btidCredentialProvider);
+      if (cred != null && cred.walletAddress.isNotEmpty) {
+        final realtime = ref.read(realtimeChannelServiceProvider);
+        if (realtime.status == RealtimeConnectionStatus.disconnected) {
+          unawaited(
+            realtime.connect(
+              walletAddress: cred.walletAddress,
+              btid: cred.btidNumber,
+            ),
+          );
+        }
+      }
     });
   }
 

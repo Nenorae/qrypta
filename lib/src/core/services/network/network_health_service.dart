@@ -6,6 +6,7 @@ import 'dart:developer' as developer;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:qrypta/src/core/config/app_config.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'network_health_models.dart';
 
 export 'network_health_models.dart';
@@ -41,6 +42,27 @@ class NetworkHealthService {
 
     final rpcResult = results[0] as _RpcProbeResult;
     final ezsignResult = results[1] as _EzsignProbeResult;
+
+    qaLog(
+      'health_rpc',
+      rpcResult.status.name,
+      ms: rpcResult.latencyMs,
+      meta: {
+        if (rpcResult.chainId != null) 'chainId': rpcResult.chainId,
+        if (rpcResult.blockNumber != null)
+          'blockNumber': rpcResult.blockNumber.toString(),
+        if (rpcResult.errorMessage != null) 'error': rpcResult.errorMessage,
+      },
+    );
+    qaLog(
+      'health_ezsign',
+      ezsignResult.status.name,
+      ms: ezsignResult.latencyMs,
+      meta: {
+        if (ezsignResult.errorMessage != null)
+          'error': ezsignResult.errorMessage,
+      },
+    );
 
     return NetworkHealthReport(
       rpcStatus: rpcResult.status,

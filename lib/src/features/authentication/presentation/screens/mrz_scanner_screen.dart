@@ -12,6 +12,7 @@ import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/utils/mrz_extractor.dart';
 import 'package:qrypta/src/core/utils/mrz_frame_consensus.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/features/authentication/presentation/screens/passport_verification_flow_screen.dart';
 import 'package:qrypta/src/features/authentication/presentation/widgets/manual_passport_input_sheet.dart';
 import 'package:qrypta/src/features/authentication/presentation/widgets/mrz_detected_result_sheet.dart';
@@ -47,6 +48,8 @@ class _MrzScannerScreenState extends State<MrzScannerScreen>
   bool _isBusy = false;
   bool _isTorchOn = false;
   DateTime _lastFrameTime = DateTime.now();
+  DateTime _lastRejectedLogTime = DateTime.fromMillisecondsSinceEpoch(0);
+  final Stopwatch _scanStopwatch = Stopwatch();
 
   Timer? _timeoutTimer;
   bool _showManualInputBanner = false;
@@ -130,6 +133,7 @@ class _MrzScannerScreenState extends State<MrzScannerScreen>
 
     final status = await Permission.camera.request();
     if (!status.isGranted) {
+      qaLog('mrz_camera_init', 'permission_denied');
       if (mounted) {
         setState(() {
           _state = ScannerState.permissionDenied;
@@ -142,6 +146,7 @@ class _MrzScannerScreenState extends State<MrzScannerScreen>
     try {
       final cameras = await availableCameras();
       if (cameras.isEmpty) {
+        qaLog('mrz_camera_init', 'camera_unavailable');
         if (mounted) {
           setState(() {
             _state = ScannerState.cameraUnavailable;
@@ -181,6 +186,10 @@ class _MrzScannerScreenState extends State<MrzScannerScreen>
       }
 
       _cameraController = controller;
+      _scanStopwatch
+        ..reset()
+        ..start();
+      qaLog('mrz_camera_init', 'ok');
       setState(() {
         _state = ScannerState.searching;
         _statusMessage = 'Mencari pita MRZ paspor...';
@@ -189,6 +198,7 @@ class _MrzScannerScreenState extends State<MrzScannerScreen>
       // Mulai frame stream dengan throttling (~3-4 fps)
       await controller.startImageStream(_processCameraFrame);
     } on Object catch (e) {
+      QaTelemetry.logError('mrz_camera_init', e);
       if (mounted) {
         setState(() {
           _state = ScannerState.cameraUnavailable;
@@ -260,6 +270,13 @@ class _MrzScannerScreenState extends State<MrzScannerScreen>
           // Konsensus multi-frame tercapai!
           _detectedResult = consensusResult;
           _timeoutTimer?.cancel();
+          _scanStopwatch.stop();
+          qaLog(
+            'mrz_consensus',
+            'ok',
+            ms: _scanStopwatch.elapsedMilliseconds,
+            meta: {'valid': consensusResult.isValid},
+          );
           await _stopCameraStream();
 
           setState(() {
@@ -276,14 +293,36 @@ class _MrzScannerScreenState extends State<MrzScannerScreen>
           });
         }
       } else if (frameParsed != null) {
-        // Terbaca sebagian / check digit belum cocok
+        // Terbaca sebagian / check digit belum cocok (E3b: ditolak sebelum NFC BAC/PACE)
         _consensus.reset();
+        if (now.difference(_lastRejectedLogTime).inMilliseconds >= 2000) {
+          _lastRejectedLogTime = now;
+          qaLog(
+            'mrz_frame_rejected',
+            'checksum_failed',
+            meta: {
+              'docValid': frameParsed.isPassportNumberValid,
+              'dobValid': frameParsed.isBirthDateValid,
+              'expValid': frameParsed.isExpiryDateValid,
+            },
+          );
+        }
         setState(() {
           _state = ScannerState.partialDetected;
           _statusMessage = 'Pita MRZ terdeteksi, sesuaikan fokus...';
         });
       } else {
         _consensus.reset();
+        if (lineCandidates.isNotEmpty &&
+            now.difference(_lastRejectedLogTime).inMilliseconds >= 2500 &&
+            recognizedText.text.contains('<')) {
+          _lastRejectedLogTime = now;
+          qaLog(
+            'mrz_frame_rejected',
+            'format_or_checksum_rejected',
+            meta: {'lineCount': lineCandidates.length},
+          );
+        }
         if (_state != ScannerState.searching) {
           setState(() {
             _state = ScannerState.searching;

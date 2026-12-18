@@ -9,6 +9,7 @@ import 'package:qrypta/src/core/data/models/btid_credential_model.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/services/blockchain/blockchain_service.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/features/authentication/presentation/providers/auth_providers.dart';
 import 'package:qrypta/src/features/authentication/presentation/providers/btid_provider.dart';
 import 'package:qrypta/src/features/home/presentation/screens/home_screen.dart';
@@ -84,6 +85,11 @@ class _BtidIssuedScreenState extends ConsumerState<BtidIssuedScreen> {
             .read(passportPhotoStorageProvider)
             .savePhoto(widget.facePhotoBytes!);
         ref.invalidate(localPassportPhotoProvider);
+        qaLog(
+          'photo_vault_save',
+          'ok',
+          meta: {'bytes': widget.facePhotoBytes!.length},
+        );
       }
 
       // 5. Submit issuance audit record to ezsign-core / Besu (handled with outbox in Phase 4)
@@ -92,6 +98,7 @@ class _BtidIssuedScreenState extends ConsumerState<BtidIssuedScreen> {
         btid: credential.btidNumber,
         fullName: credential.fullName,
         walletAddress: address,
+        privateKeyHex: privateKey,
       );
 
       // 6. Invalidate authStateProvider so lock wrapper recognizes the wallet

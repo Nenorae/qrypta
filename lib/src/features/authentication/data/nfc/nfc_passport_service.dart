@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:nfc_manager/nfc_manager.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/apdu_service.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/bac_crypto.dart';
 import 'package:qrypta/src/features/authentication/data/nfc/csca_trust_store.dart';
@@ -71,38 +72,66 @@ class NfcPassportService {
     } on Object {
       paceInfo = null;
     }
+    qaLog(
+      'nfc_card_access',
+      (paceInfo != null && paceInfo.paceSupported) ? 'pace_supported' : 'bac_only',
+      meta: {
+        if (paceInfo != null && paceInfo.paceSupported)
+          'protocol': paceInfo.preferredMechanism.protocolDescription,
+      },
+    );
 
     // 2 & 3. Establish Secure Channel: BAC terlebih dahulu (K-3) dengan fallback otomatis ke PACE-ECDH-GM
     // (atau PACE lebih dulu bila preferPace=true dan EF.CardAccess mendukung ECDH-GM-AES).
+    final authSw = Stopwatch()..start();
     final sessionKeys = await _establishSecureChannel(
       transceiver: transceiver,
       cameraMrz: cameraMrz,
       paceInfo: paceInfo,
       onProgress: onProgress,
     );
+    authSw.stop();
+    qaLog(
+      'nfc_secure_channel',
+      'ok',
+      ms: authSw.elapsedMilliseconds,
+      meta: {'protocol': sessionKeys.cipherAlgorithm.isAes ? 'PACE-GM' : 'BAC'},
+    );
 
     // 4. Membaca EF.COM (File ID 011E) secara opsional (informasional; kegagalan baca/parse tidak menghentikan DG1/DG2)
     onProgress?.call(NfcReadStage.readingEfCom, 'Reading elementary file directory (EF.COM)...');
+    final efComSw = Stopwatch()..start();
     final parsedEfCom = await _tryReadOptionalEfCom(
       transceiver: transceiver,
       sessionKeys: sessionKeys,
       onProgress: onProgress,
     );
+    efComSw.stop();
+    qaLog(
+      'nfc_ef_com',
+      parsedEfCom != null ? 'ok' : 'skipped',
+      ms: efComSw.elapsedMilliseconds,
+    );
 
     // 5. Membaca DG1 (File ID 0101) - Data MRZ Chip
     onProgress?.call(NfcReadStage.readingDg1, 'Reading passport data (DG1: MRZ)...');
+    final dg1Sw = Stopwatch()..start();
     final dg1Bytes = await ApduService.readFullElementaryFile(
       transceiver,
       ApduService.fileIdDg1,
       sessionKeys,
     );
     final chipMrz = parseDg1Mrz(dg1Bytes);
+    dg1Sw.stop();
+    qaLog('nfc_dg1', 'ok', ms: dg1Sw.elapsedMilliseconds, meta: {'bytes': dg1Bytes.length});
 
     // 6. VALIDASI KRITIS (Phase 8.1 #3): Cocokkan DG1 Chip dengan MRZ OCR Kamera!
     checkMrzConsistency(cameraMrz: cameraMrz, chipMrz: chipMrz);
+    qaLog('nfc_mrz_consistency', 'ok');
 
     // 7. Membaca DG2 (File ID 0102) - Foto Wajah Biometrik Chip (tidak diblokir oleh EF.COM)
     onProgress?.call(NfcReadStage.readingDg2, 'Reading passport portrait photo (DG2)...');
+    final dg2Sw = Stopwatch()..start();
     final dg2Bytes = await ApduService.readFullElementaryFile(
       transceiver,
       ApduService.fileIdDg2,
@@ -116,29 +145,60 @@ class NfcPassportService {
         );
       },
     );
+    dg2Sw.stop();
+    qaLog('nfc_dg2_read', 'ok', ms: dg2Sw.elapsedMilliseconds, meta: {'bytes': dg2Bytes.length});
 
     // 8. Parsing & Dekode Foto Wajah DG2 (ISO 19794-5 + JPEG / JPEG 2000)
     onProgress?.call(NfcReadStage.readingDg2, 'Decoding passport portrait photo (DG2)...');
+    final decodeSw = Stopwatch()..start();
     final parsedDg2 = Dg2Parser.parse(dg2Bytes);
     final decodedPhoto = await _imageDecoder.decode(parsedDg2);
+    decodeSw.stop();
+    qaLog(
+      'nfc_dg2_decode',
+      decodedPhoto.decodeError == null ? 'ok' : 'error',
+      ms: decodeSw.elapsedMilliseconds,
+      meta: {
+        'format': decodedPhoto.sourceFormat,
+        'width': decodedPhoto.width,
+        'height': decodedPhoto.height,
+        'bytes': decodedPhoto.displayableBytes?.length ?? 0,
+        if (decodedPhoto.decodeError != null) 'error': decodedPhoto.decodeError,
+      },
+    );
 
     // 9. Membaca EF.SOD (File ID 011D) - Security Object for Data
     onProgress?.call(NfcReadStage.readingEfSod, 'Reading signed security data (SOD)...');
+    final sodSw = Stopwatch()..start();
     final efSodBytes = await ApduService.readFullElementaryFile(
       transceiver,
       ApduService.fileIdEfSod,
       sessionKeys,
     );
+    sodSw.stop();
+    qaLog('nfc_ef_sod', 'ok', ms: sodSw.elapsedMilliseconds, meta: {'bytes': efSodBytes.length});
 
     // 10. Verifikasi Kriptografis Passive Authentication (PA) atas DG1 & DG2
     onProgress?.call(NfcReadStage.readingEfSod, 'Cryptographically verifying SOD against ICAO PKD CSCA...');
+    final paSw = Stopwatch()..start();
     final passiveAuthResult = await _passiveAuthService.verifyPassiveAuthenticationAsync(
       rawSod: efSodBytes,
       dataGroups: {1: dg1Bytes, 2: dg2Bytes},
       issuingCountry: chipMrz.nationality.isNotEmpty ? chipMrz.nationality : cameraMrz.nationality,
     );
+    paSw.stop();
+    qaLog(
+      'nfc_passive_auth',
+      passiveAuthResult.status.name,
+      ms: paSw.elapsedMilliseconds,
+      meta: {
+        'dg1Match': passiveAuthResult.dgHashesMatched[1] == true,
+        'dg2Match': passiveAuthResult.dgHashesMatched[2] == true,
+      },
+    );
 
     stopwatch.stop();
+    qaLog('nfc_read_passport', 'ok', ms: stopwatch.elapsedMilliseconds);
     onProgress?.call(NfcReadStage.completed, 'Chip read and Passive Authentication completed!');
 
     final List<int> resolvedDataGroups = parsedEfCom != null
@@ -299,14 +359,17 @@ class NfcPassportService {
   }) async {
     final availability = await checkHardwareAvailability();
     if (availability == NfcAvailability.disabled) {
+      qaLog('nfc_session', 'disabled');
       onError(const NfcHardwareUnavailable('NFC is disabled. Please enable NFC in settings.'));
       return;
     }
     if (availability == NfcAvailability.unsupported) {
+      qaLog('nfc_session', 'unsupported');
       onError(const NfcHardwareUnavailable('NFC is not supported on this device.', isSupported: false));
       return;
     }
 
+    qaLog('nfc_session', 'waiting_tag');
     onProgress(NfcReadStage.waitingForPassport, 'Hold passport firmly against phone NFC area');
 
     try {
@@ -324,14 +387,21 @@ class NfcPassportService {
             onSuccess(result);
           } on AppFailure catch (e) {
             await NfcManager.instance.stopSession();
+            qaLog(
+              'nfc_session',
+              'error',
+              meta: {'failureType': e.runtimeType.toString()},
+            );
             onError(e);
           } on Object catch (e) {
             await NfcManager.instance.stopSession();
+            QaTelemetry.logError('nfc_session', e);
             onError(NfcApduException('NFC reading failed: $e'));
           }
         },
       );
     } on Object catch (e) {
+      QaTelemetry.logError('nfc_session', e);
       onError(NfcHardwareUnavailable('Failed to start NFC session: $e'));
     }
   }

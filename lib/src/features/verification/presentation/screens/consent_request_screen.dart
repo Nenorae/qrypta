@@ -201,7 +201,10 @@ class _ConsentRequestScreenState extends ConsumerState<ConsentRequestScreen> {
     setState(() => _isSubmitting = true);
 
     try {
-      final privateKey = await ref.read(getPrivateKeyUseCaseProvider)() ?? '0x0';
+      final privateKey = await ref.read(getPrivateKeyUseCaseProvider)();
+      if (privateKey == null || privateKey.isEmpty) {
+        throw const ValidationFailure('Private key not found in secure storage');
+      }
       final cred = ref.read(btidCredentialProvider);
       final actor = ref.read(actorRefProvider);
       final approvedMap = <String, dynamic>{

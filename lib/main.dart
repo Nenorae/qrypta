@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -9,6 +11,9 @@ import 'package:qrypta/src/core/config/config_validator.dart';
 import 'package:qrypta/src/core/config/config_error_app.dart';
 import 'package:qrypta/src/core/config/theme/app_theme.dart';
 import 'package:qrypta/src/core/providers/foundation_providers.dart';
+import 'package:qrypta/src/core/services/network/network_health_service.dart';
+import 'package:qrypta/src/core/services/sync/startup_sync_coordinator.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/features/authentication/presentation/providers/auth_providers.dart';
 import 'package:qrypta/src/features/authentication/presentation/screens/auth_wrapper.dart';
 import 'package:qrypta/src/features/authentication/presentation/screens/pin_verification_screen.dart';
@@ -21,10 +26,30 @@ import 'package:qrypta/src/core/graphql/graphql_provider.dart'
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  // Global error trace untuk build --release (Tahap 2 Jalur B / OBS-01)
+  FlutterError.onError = (FlutterErrorDetails details) {
+    FlutterError.presentError(details);
+    QaTelemetry.logError(
+      'flutter_error',
+      details.exception,
+      stack: details.stack,
+      meta: {'library': details.library ?? 'unknown'},
+    );
+  };
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    QaTelemetry.logError('platform_error', error, stack: stack);
+    debugPrint('Uncaught platform error: $error');
+    return false;
+  };
+
+  qaLog('app_boot', 'starting');
+
   // Validate compile-time configuration against Golden Rule R5
   try {
     ConfigValidator.validate();
+    qaLog('config_validate', 'ok');
   } on ConfigValidationException catch (e) {
+    qaLog('config_validate', 'error', meta: {'errorType': e.runtimeType.toString()});
     debugPrint("Configuration Validation Failed (R5):\n$e");
     runApp(ConfigErrorApp(exception: e));
     return;
@@ -36,7 +61,11 @@ void main() async {
     await Hive.openBox('graphqlClientStore');
     await Hive.openBox('tx_intents');
     await Hive.openBox('outbox_box');
+    await Hive.openBox('audit_transactions_box');
+    await Hive.openBox('btid_credential_box');
+    qaLog('hive_init', 'ok');
   } on Object catch (e) {
+    QaTelemetry.logError('hive_init', e);
     debugPrint("Warning: Gagal inisialisasi Hive: $e");
   }
 
@@ -106,6 +135,9 @@ class _InitializerState extends ConsumerState<Initializer> {
 
       // Cek status login
       await ref.read(authStateProvider.future);
+
+      // Jalankan recovery transaksi tertunda & mulai outbox periodic sync (P0 #2 & #4)
+      await ref.read(startupSyncCoordinatorProvider).initializeOnStartup();
 
       if (mounted) {
         Navigator.of(context).pushReplacement(
@@ -202,6 +234,10 @@ class _AppLockWrapperState extends ConsumerState<AppLockWrapper>
       if (hasWallet) {
         ref.read(appLockProvider.notifier).lock();
       }
+    } else if (state == AppLifecycleState.resumed) {
+      qaLog('app_lifecycle', 'resumed');
+      unawaited(ref.read(networkHealthProvider.notifier).checkHealth());
+      unawaited(ref.read(startupSyncCoordinatorProvider).onAppResumed());
     }
   }
 
@@ -211,6 +247,21 @@ class _AppLockWrapperState extends ConsumerState<AppLockWrapper>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<NetworkHealthReport>(networkHealthProvider, (previous, next) {
+      final ezsignRecovered = next.ezsignStatus == ComponentStatus.healthy &&
+          previous?.ezsignStatus != ComponentStatus.healthy;
+      final rpcRecovered = next.rpcStatus == ComponentStatus.healthy &&
+          previous?.rpcStatus != ComponentStatus.healthy;
+      if (ezsignRecovered || rpcRecovered) {
+        unawaited(
+          ref.read(startupSyncCoordinatorProvider).onNetworkRecovered(
+                rpcHealthy: rpcRecovered,
+                ezsignHealthy: ezsignRecovered,
+              ),
+        );
+      }
+    });
+
     final authState = ref.watch(authStateProvider);
     final isLocked = ref.watch(appLockProvider);
 

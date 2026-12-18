@@ -14,6 +14,7 @@ import 'package:qrypta/src/core/services/blockchain/blockchain_service.dart';
 import 'package:qrypta/src/core/transaction/state_machine/tx_state.dart';
 import 'package:qrypta/src/core/transaction/state_machine/tx_state_machine.dart';
 import 'package:qrypta/src/core/utils/formatters.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/features/authentication/presentation/providers/auth_providers.dart';
 import 'package:qrypta/src/features/authentication/presentation/providers/btid_provider.dart';
 import 'package:qrypta/src/features/tokens/presentation/providers/token_provider.dart';
@@ -139,122 +140,192 @@ class PaymentNotifier extends StateNotifier<PaymentState> {
   Future<LevyReceiptData> payTouristLevy({
     required String paymentMethod,
   }) async {
+    if (state.isLoading || state.isTransferring) {
+      qaLog('levy_pay', 'double_tap_blocked');
+      throw const ValidationFailure(
+        'Transaksi pembayaran sedang diproses. Mohon tunggu hingga selesai.',
+      );
+    }
+
+    final levySw = Stopwatch()..start();
+    qaLog('levy_pay', 'start', meta: {'method': paymentMethod});
     state = state.copyWith(isLoading: true, errorMessage: null);
 
-    // 1. Otorisasi Biometrik / PIN
-    final authOk = await AuthenticationService.authenticate(
-      'Authorize Bali Tourist Levy payment (IDR 150,000)',
-    );
-
-    if (!authOk) {
-      const failure = ValidationFailure('Otorisasi biometrik/PIN dibatalkan atau gagal.');
-      state = state.copyWith(isLoading: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    // 2. Validasi kredensial BTID
-    final btidCred = ref.read(btidCredentialProvider);
-    if (btidCred == null || btidCred.walletAddress.isEmpty) {
-      const failure = ValidationFailure('Kredensial BTID belum aktif atau dompet belum siap.');
-      state = state.copyWith(isLoading: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    if (btidCred.isLevyPaid) {
-      const failure = ValidationFailure('Tourist Levy sudah berstatus lunas (Paid).');
-      state = state.copyWith(isLoading: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    // 3. Validasi metode pembayaran (F-03b: non-wallet ditolak transparan)
-    if (paymentMethod != 'wallet') {
-      final failure = ValidationFailure(
-        'Metode pembayaran $paymentMethod belum tersedia untuk penyelesaian on-chain resmi.',
-      );
-      state = state.copyWith(isLoading: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    final userWallet = btidCred.walletAddress;
-    final btid = btidCred.btidNumber;
-    final touristName = btidCred.fullName;
-    final passportMasked = btidCred.passportMasked;
-    final bapendaTreasury = BlockchainConfig.bapendaTreasuryAddress;
-
-    final rand = Random();
-    final levyRef = 'LVY-${100000 + rand.nextInt(900000)}';
-
-    final blockchainService = ref.read(blockchainServiceProvider);
-    final getPrivateKey = ref.read(getPrivateKeyUseCaseProvider);
-    final privateKey = await getPrivateKey();
-
-    if (privateKey == null || privateKey.isEmpty) {
-      const failure = ValidationFailure('Private key tidak tersedia di secure storage.');
-      state = state.copyWith(isLoading: false, isTransferring: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    final idrtAddress = AppConfig.idrtContractAddress;
-    final decimals = AppConfig.idrtDecimals;
-    final amountBigInt = parseAmountToBigInt('150000', decimals);
-
-    // 4. Inisialisasi State Machine transaksi
-    final txRepo = ref.read(txIntentRepositoryProvider);
-    final txRecovery = ref.read(txRecoveryServiceProvider);
-    final stateMachine = TxStateMachine(repository: txRepo);
-
-    await stateMachine.startIntent(
-      kind: 'levy',
-      ref: levyRef,
-      from: userWallet,
-      to: bapendaTreasury,
-      amount: amountBigInt.toString(),
-    );
-
-    state = state.copyWith(isTransferring: true);
-
-    String txHash;
     try {
-      try {
-        final currentBalance = await blockchainService.erc20.getErc20Balance(
-          idrtAddress,
-          userWallet,
+      // 1. Otorisasi Biometrik / PIN
+      final authOk = await AuthenticationService.authenticate(
+        'Authorize Bali Tourist Levy payment (IDR 150,000)',
+      );
+
+      if (!authOk) {
+        throw const ValidationFailure('Otorisasi biometrik/PIN dibatalkan atau gagal.');
+      }
+
+      // 2. Validasi kredensial BTID
+      final btidCred = ref.read(btidCredentialProvider);
+      if (btidCred == null || btidCred.walletAddress.isEmpty) {
+        throw const ValidationFailure('Kredensial BTID belum aktif atau dompet belum siap.');
+      }
+
+      if (btidCred.isLevyPaid) {
+        throw const ValidationFailure('Tourist Levy sudah berstatus lunas (Paid).');
+      }
+
+      // 3. Validasi metode pembayaran (F-03b: non-wallet ditolak transparan)
+      if (paymentMethod != 'wallet') {
+        throw ValidationFailure(
+          'Metode pembayaran $paymentMethod belum tersedia untuk penyelesaian on-chain resmi.',
         );
-        if (currentBalance < amountBigInt) {
-          throw const InsufficientBalance(
-            'Saldo IDRT tidak mencukupi untuk pembayaran retribusi (butuh Rp 150.000).',
+      }
+
+      final userWallet = btidCred.walletAddress;
+      final btid = btidCred.btidNumber;
+      final touristName = btidCred.fullName;
+      final passportMasked = btidCred.passportMasked;
+      final bapendaTreasury = BlockchainConfig.bapendaTreasuryAddress;
+
+      final rand = Random();
+      final levyRef = 'LVY-${100000 + rand.nextInt(900000)}';
+
+      final blockchainService = ref.read(blockchainServiceProvider);
+      final getPrivateKey = ref.read(getPrivateKeyUseCaseProvider);
+      final privateKey = await getPrivateKey();
+
+      if (privateKey == null || privateKey.isEmpty) {
+        throw const ValidationFailure('Private key tidak tersedia di secure storage.');
+      }
+
+      final idrtAddress = AppConfig.idrtContractAddress;
+      final decimals = AppConfig.idrtDecimals;
+      final amountBigInt = parseAmountToBigInt('150000', decimals);
+
+      // 4. Inisialisasi State Machine transaksi
+      final txRepo = ref.read(txIntentRepositoryProvider);
+      final txRecovery = ref.read(txRecoveryServiceProvider);
+      final stateMachine = TxStateMachine(repository: txRepo);
+
+      await stateMachine.startIntent(
+        kind: 'levy',
+        ref: levyRef,
+        from: userWallet,
+        to: bapendaTreasury,
+        amount: amountBigInt.toString(),
+      );
+
+      state = state.copyWith(isTransferring: true);
+
+      String txHash;
+      try {
+        try {
+          final currentBalance = await blockchainService.erc20.getErc20Balance(
+            idrtAddress,
+            userWallet,
           );
+          if (currentBalance < amountBigInt) {
+            throw const InsufficientBalance(
+              'Saldo IDRT tidak mencukupi untuk pembayaran retribusi (butuh Rp 150.000).',
+            );
+          }
+        } on AppFailure {
+          rethrow;
+        } on Object catch (e) {
+          developer.log('Pengecekan saldo awal lewati ke broadcast: $e', name: 'PaymentController');
+          state = state.copyWith(errorMessage: null);
         }
-      } on AppFailure {
-        rethrow;
+
+        await stateMachine.transitionTo(TxState.signing);
+        await stateMachine.transitionTo(TxState.broadcasting);
+
+        txHash = await blockchainService.erc20.sendErc20Token(
+          privateKey: privateKey,
+          contractHex: idrtAddress,
+          recipientHex: bapendaTreasury,
+          amount: amountBigInt,
+        );
+        qaLog('levy_pay', 'broadcast_ok', meta: {'txHash': txHash});
+
+        await stateMachine.transitionTo(TxState.pending, txHash: txHash);
+
+        final receipt = await txRecovery.pollReceiptUntilMined(txHash);
+
+        await stateMachine.transitionTo(
+          TxState.confirmed,
+          blockNumber: BigInt.from(receipt.blockNumber.blockNum),
+        );
       } on Object catch (e) {
-        developer.log('Pengecekan saldo awal lewati ke broadcast: $e', name: 'PaymentController');
+        final failure = NetworkExceptionAdapter.fromException(e);
+        await stateMachine.transitionTo(
+          TxState.failed,
+          failureReason: failure.message,
+        );
+        throw failure;
+      }
+
+      // 5. Catat audit finansial & update status lokal
+      final verificationService = ref.read(blockchainServiceProvider).verification;
+      try {
+        await verificationService.recordLevyPaymentAudit(
+          levyRef: levyRef,
+          txHash: txHash,
+          btid: btid,
+          amountFormatted: 'IDR 150,000',
+          walletAddress: userWallet,
+          privateKeyHex: privateKey,
+        );
+      } on Object catch (e) {
+        developer.log('Pencatatan audit levy server tertunda: $e', name: 'PaymentController');
         state = state.copyWith(errorMessage: null);
       }
 
-      await stateMachine.transitionTo(TxState.signing);
-      await stateMachine.transitionTo(TxState.broadcasting);
+      await ref
+          .read(btidCredentialProvider.notifier)
+          .updateLevyStatus('paid', receiptRef: levyRef, txHash: txHash);
 
-      txHash = await blockchainService.erc20.sendErc20Token(
-        privateKey: privateKey,
-        contractHex: idrtAddress,
-        recipientHex: bapendaTreasury,
-        amount: amountBigInt,
+      try {
+        await ref.read(tokenNotifierProvider.notifier).fetchUserTokens();
+        await ref.read(verificationControllerProvider.notifier).loadAuditHistory();
+      } on Object catch (e) {
+        developer.log('Penyegaran state pasca-transaksi: $e', name: 'PaymentController');
+        state = state.copyWith(errorMessage: null);
+      }
+
+      final receipt = LevyReceiptData(
+        receiptRef: levyRef,
+        touristName: touristName,
+        btidNumber: btid,
+        passportMasked: passportMasked,
+        amount: 'IDR 150,000',
+        amountRaw: 150000,
+        paymentMethod: 'Qrypta IDRT Wallet Balance',
+        txHash: txHash,
+        timestamp: DateTime.now(),
+        bapendaAddress: bapendaTreasury,
+        mrzLine1: LevyReceiptData.generateMrzLine1(levyRef, 150000),
+        mrzLine2: LevyReceiptData.generateMrzLine2(btid),
       );
 
-      await stateMachine.transitionTo(TxState.pending, txHash: txHash);
-
-      final receipt = await txRecovery.pollReceiptUntilMined(txHash);
-
-      await stateMachine.transitionTo(
-        TxState.confirmed,
-        blockNumber: BigInt.from(receipt.blockNumber.blockNum),
+      levySw.stop();
+      qaLog(
+        'levy_pay',
+        'ok',
+        ms: levySw.elapsedMilliseconds,
+        meta: {'txHash': txHash, 'levyRef': levyRef},
       );
+
+      state = state.copyWith(
+        isLoading: false,
+        isTransferring: false,
+        lastLevyReceipt: receipt,
+      );
+
+      return receipt;
     } on Object catch (e) {
-      final failure = NetworkExceptionAdapter.fromException(e);
-      await stateMachine.transitionTo(
-        TxState.failed,
-        failureReason: failure.message,
+      levySw.stop();
+      final failure = e is AppFailure ? e : NetworkExceptionAdapter.fromException(e);
+      QaTelemetry.logError(
+        'levy_pay',
+        failure,
+        meta: {'ms': levySw.elapsedMilliseconds},
       );
       state = state.copyWith(
         isLoading: false,
@@ -263,56 +334,6 @@ class PaymentNotifier extends StateNotifier<PaymentState> {
       );
       throw failure;
     }
-
-    // 5. Catat audit finansial & update status lokal
-    final verificationService = ref.read(blockchainServiceProvider).verification;
-    try {
-      await verificationService.recordLevyPaymentAudit(
-        levyRef: levyRef,
-        txHash: txHash,
-        btid: btid,
-        amountFormatted: 'IDR 150,000',
-        walletAddress: userWallet,
-      );
-    } on Object catch (e) {
-      developer.log('Pencatatan audit levy server tertunda: $e', name: 'PaymentController');
-      state = state.copyWith(errorMessage: null);
-    }
-
-    await ref
-        .read(btidCredentialProvider.notifier)
-        .updateLevyStatus('paid', receiptRef: levyRef, txHash: txHash);
-
-    try {
-      await ref.read(tokenNotifierProvider.notifier).fetchUserTokens();
-      await ref.read(verificationControllerProvider.notifier).loadAuditHistory();
-    } on Object catch (e) {
-      developer.log('Penyegaran state pasca-transaksi: $e', name: 'PaymentController');
-      state = state.copyWith(errorMessage: null);
-    }
-
-    final receipt = LevyReceiptData(
-      receiptRef: levyRef,
-      touristName: touristName,
-      btidNumber: btid,
-      passportMasked: passportMasked,
-      amount: 'IDR 150,000',
-      amountRaw: 150000,
-      paymentMethod: 'Qrypta IDRT Wallet Balance',
-      txHash: txHash,
-      timestamp: DateTime.now(),
-      bapendaAddress: bapendaTreasury,
-      mrzLine1: LevyReceiptData.generateMrzLine1(levyRef, 150000),
-      mrzLine2: LevyReceiptData.generateMrzLine2(btid),
-    );
-
-    state = state.copyWith(
-      isLoading: false,
-      isTransferring: false,
-      lastLevyReceipt: receipt,
-    );
-
-    return receipt;
   }
 
   /// Eksekusi Pembayaran Merchant QRIS on-chain tanpa fallback palsu
@@ -323,107 +344,190 @@ class PaymentNotifier extends StateNotifier<PaymentState> {
     required int amountIdr,
     String? itemDescription,
   }) async {
+    if (state.isLoading || state.isTransferring) {
+      qaLog('qris_pay', 'double_tap_blocked', meta: {'merchantId': merchantId});
+      throw const ValidationFailure(
+        'Transaksi pembayaran sedang diproses. Mohon tunggu hingga selesai.',
+      );
+    }
+
+    final qrisSw = Stopwatch()..start();
+    qaLog(
+      'qris_pay',
+      'start',
+      meta: {'merchantId': merchantId, 'amountIdr': amountIdr},
+    );
     state = state.copyWith(isLoading: true, errorMessage: null);
 
-    final formattedAmount = NumberFormat.currency(
-      locale: 'id_ID',
-      symbol: 'IDR ',
-      decimalDigits: 0,
-    ).format(amountIdr);
-
-    // 1. Otorisasi PIN / Biometrik
-    final authOk = await AuthenticationService.authenticate(
-      'Authorize payment of $formattedAmount to $merchantName',
-    );
-
-    if (!authOk) {
-      const failure = ValidationFailure('Otorisasi biometrik/PIN dibatalkan atau gagal.');
-      state = state.copyWith(isLoading: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    final btidCred = ref.read(btidCredentialProvider);
-    if (btidCred == null || btidCred.walletAddress.isEmpty) {
-      const failure = ValidationFailure('Kredensial BTID belum aktif atau dompet belum siap.');
-      state = state.copyWith(isLoading: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    final userWallet = btidCred.walletAddress;
-    final rand = Random();
-    final payRef = 'PAY-${100000 + rand.nextInt(900000)}';
-
-    final blockchainService = ref.read(blockchainServiceProvider);
-    final getPrivateKey = ref.read(getPrivateKeyUseCaseProvider);
-    final privateKey = await getPrivateKey();
-
-    if (privateKey == null || privateKey.isEmpty) {
-      const failure = ValidationFailure('Private key tidak tersedia di secure storage.');
-      state = state.copyWith(isLoading: false, isTransferring: false, errorMessage: failure.message);
-      throw failure;
-    }
-
-    final idrtAddress = AppConfig.idrtContractAddress;
-    final decimals = AppConfig.idrtDecimals;
-    final amountBigInt = parseAmountToBigInt(amountIdr.toString(), decimals);
-
-    // 2. Inisialisasi State Machine transaksi
-    final txRepo = ref.read(txIntentRepositoryProvider);
-    final txRecovery = ref.read(txRecoveryServiceProvider);
-    final stateMachine = TxStateMachine(repository: txRepo);
-
-    await stateMachine.startIntent(
-      kind: 'qris',
-      ref: payRef,
-      from: userWallet,
-      to: merchantAddress,
-      amount: amountBigInt.toString(),
-    );
-
-    state = state.copyWith(isTransferring: true);
-
-    String txHash;
     try {
+      final formattedAmount = NumberFormat.currency(
+        locale: 'id_ID',
+        symbol: 'IDR ',
+        decimalDigits: 0,
+      ).format(amountIdr);
+
+      // 1. Otorisasi PIN / Biometrik
+      final authOk = await AuthenticationService.authenticate(
+        'Authorize payment of $formattedAmount to $merchantName',
+      );
+
+      if (!authOk) {
+        throw const ValidationFailure('Otorisasi biometrik/PIN dibatalkan atau gagal.');
+      }
+
+      final btidCred = ref.read(btidCredentialProvider);
+      if (btidCred == null || btidCred.walletAddress.isEmpty) {
+        throw const ValidationFailure('Kredensial BTID belum aktif atau dompet belum siap.');
+      }
+
+      final userWallet = btidCred.walletAddress;
+      final rand = Random();
+      final payRef = 'PAY-${100000 + rand.nextInt(900000)}';
+
+      final blockchainService = ref.read(blockchainServiceProvider);
+      final getPrivateKey = ref.read(getPrivateKeyUseCaseProvider);
+      final privateKey = await getPrivateKey();
+
+      if (privateKey == null || privateKey.isEmpty) {
+        throw const ValidationFailure('Private key tidak tersedia di secure storage.');
+      }
+
+      final idrtAddress = AppConfig.idrtContractAddress;
+      final decimals = AppConfig.idrtDecimals;
+      final amountBigInt = parseAmountToBigInt(amountIdr.toString(), decimals);
+
+      // 2. Inisialisasi State Machine transaksi
+      final txRepo = ref.read(txIntentRepositoryProvider);
+      final txRecovery = ref.read(txRecoveryServiceProvider);
+      final stateMachine = TxStateMachine(repository: txRepo);
+
+      await stateMachine.startIntent(
+        kind: 'qris',
+        ref: payRef,
+        from: userWallet,
+        to: merchantAddress,
+        amount: amountBigInt.toString(),
+      );
+
+      state = state.copyWith(isTransferring: true);
+
+      String txHash;
       try {
-        final currentBalance = await blockchainService.erc20.getErc20Balance(
-          idrtAddress,
-          userWallet,
-        );
-        if (currentBalance < amountBigInt) {
-          throw InsufficientBalance(
-            'Saldo IDRT tidak mencukupi untuk pembayaran QRIS ($formattedAmount).',
+        try {
+          final currentBalance = await blockchainService.erc20.getErc20Balance(
+            idrtAddress,
+            userWallet,
           );
+          if (currentBalance < amountBigInt) {
+            throw InsufficientBalance(
+              'Saldo IDRT tidak mencukupi untuk pembayaran QRIS ($formattedAmount).',
+            );
+          }
+        } on AppFailure {
+          rethrow;
+        } on Object catch (e) {
+          developer.log('Pengecekan saldo QRIS lewati ke broadcast: $e', name: 'PaymentController');
+          state = state.copyWith(errorMessage: null);
         }
-      } on AppFailure {
-        rethrow;
+
+        await stateMachine.transitionTo(TxState.signing);
+        await stateMachine.transitionTo(TxState.broadcasting);
+
+        txHash = await blockchainService.erc20.sendErc20Token(
+          privateKey: privateKey,
+          contractHex: idrtAddress,
+          recipientHex: merchantAddress,
+          amount: amountBigInt,
+        );
+        qaLog(
+          'qris_pay',
+          'broadcast_ok',
+          meta: {'txHash': txHash, 'merchantId': merchantId},
+        );
+
+        await stateMachine.transitionTo(TxState.pending, txHash: txHash);
+
+        final receipt = await txRecovery.pollReceiptUntilMined(txHash);
+
+        await stateMachine.transitionTo(
+          TxState.confirmed,
+          blockNumber: BigInt.from(receipt.blockNumber.blockNum),
+        );
       } on Object catch (e) {
-        developer.log('Pengecekan saldo QRIS lewati ke broadcast: $e', name: 'PaymentController');
+        final failure = NetworkExceptionAdapter.fromException(e);
+        await stateMachine.transitionTo(
+          TxState.failed,
+          failureReason: failure.message,
+        );
+        throw failure;
+      }
+
+      // 3. Catat audit finansial QRIS
+      final verificationService = ref.read(blockchainServiceProvider).verification;
+      try {
+        await verificationService.recordQrisPaymentAudit(
+          payRef: payRef,
+          txHash: txHash,
+          merchantName: merchantName,
+          merchantId: merchantId,
+          amountFormatted: formattedAmount,
+          walletAddress: userWallet,
+          privateKeyHex: privateKey,
+          itemDescription: itemDescription,
+        );
+      } on Object catch (e) {
+        developer.log('Pencatatan audit QRIS server tertunda: $e', name: 'PaymentController');
         state = state.copyWith(errorMessage: null);
       }
 
-      await stateMachine.transitionTo(TxState.signing);
-      await stateMachine.transitionTo(TxState.broadcasting);
+      try {
+        await ref.read(tokenNotifierProvider.notifier).fetchUserTokens();
+        await ref.read(verificationControllerProvider.notifier).loadAuditHistory();
+      } on Object catch (e) {
+        developer.log('Penyegaran state pasca-transaksi: $e', name: 'PaymentController');
+        state = state.copyWith(errorMessage: null);
+      }
 
-      txHash = await blockchainService.erc20.sendErc20Token(
-        privateKey: privateKey,
-        contractHex: idrtAddress,
-        recipientHex: merchantAddress,
-        amount: amountBigInt,
+      final receipt = QrisReceiptData(
+        payRef: payRef,
+        merchantName: merchantName,
+        merchantId: merchantId,
+        merchantAddress: merchantAddress,
+        amount: formattedAmount,
+        amountRaw: amountIdr,
+        paymentMethod: 'Qrypta IDRT Wallet Balance',
+        txHash: txHash,
+        timestamp: DateTime.now(),
+        itemDescription: itemDescription ?? 'Merchant settlement',
       );
 
-      await stateMachine.transitionTo(TxState.pending, txHash: txHash);
-
-      final receipt = await txRecovery.pollReceiptUntilMined(txHash);
-
-      await stateMachine.transitionTo(
-        TxState.confirmed,
-        blockNumber: BigInt.from(receipt.blockNumber.blockNum),
+      qrisSw.stop();
+      qaLog(
+        'qris_pay',
+        'ok',
+        ms: qrisSw.elapsedMilliseconds,
+        meta: {
+          'txHash': txHash,
+          'payRef': payRef,
+          'merchantId': merchantId,
+          'amountIdr': amountIdr,
+        },
       );
+
+      state = state.copyWith(
+        isLoading: false,
+        isTransferring: false,
+        lastQrisReceipt: receipt,
+      );
+
+      return receipt;
     } on Object catch (e) {
-      final failure = NetworkExceptionAdapter.fromException(e);
-      await stateMachine.transitionTo(
-        TxState.failed,
-        failureReason: failure.message,
+      qrisSw.stop();
+      final failure = e is AppFailure ? e : NetworkExceptionAdapter.fromException(e);
+      QaTelemetry.logError(
+        'qris_pay',
+        failure,
+        meta: {'merchantId': merchantId, 'ms': qrisSw.elapsedMilliseconds},
       );
       state = state.copyWith(
         isLoading: false,
@@ -432,51 +536,5 @@ class PaymentNotifier extends StateNotifier<PaymentState> {
       );
       throw failure;
     }
-
-    // 3. Catat audit finansial QRIS
-    final verificationService = ref.read(blockchainServiceProvider).verification;
-    try {
-      await verificationService.recordQrisPaymentAudit(
-        payRef: payRef,
-        txHash: txHash,
-        merchantName: merchantName,
-        merchantId: merchantId,
-        amountFormatted: formattedAmount,
-        walletAddress: userWallet,
-        itemDescription: itemDescription,
-      );
-    } on Object catch (e) {
-      developer.log('Pencatatan audit QRIS server tertunda: $e', name: 'PaymentController');
-      state = state.copyWith(errorMessage: null);
-    }
-
-    try {
-      await ref.read(tokenNotifierProvider.notifier).fetchUserTokens();
-      await ref.read(verificationControllerProvider.notifier).loadAuditHistory();
-    } on Object catch (e) {
-      developer.log('Penyegaran state pasca-transaksi: $e', name: 'PaymentController');
-      state = state.copyWith(errorMessage: null);
-    }
-
-    final receipt = QrisReceiptData(
-      payRef: payRef,
-      merchantName: merchantName,
-      merchantId: merchantId,
-      merchantAddress: merchantAddress,
-      amount: formattedAmount,
-      amountRaw: amountIdr,
-      paymentMethod: 'Qrypta IDRT Wallet Balance',
-      txHash: txHash,
-      timestamp: DateTime.now(),
-      itemDescription: itemDescription ?? 'Merchant settlement',
-    );
-
-    state = state.copyWith(
-      isLoading: false,
-      isTransferring: false,
-      lastQrisReceipt: receipt,
-    );
-
-    return receipt;
   }
 }

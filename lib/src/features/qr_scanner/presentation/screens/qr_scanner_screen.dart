@@ -6,6 +6,7 @@ import 'package:qrypta/src/core/config/theme/app_colors.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/providers/merchant_providers.dart';
 import 'package:qrypta/src/core/services/qr/qr_payload_router.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/features/transaction/presentation/screens/qris_payment_screen.dart';
 import 'package:qrypta/src/features/transaction/presentation/screens/receive_screen.dart';
 import 'package:qrypta/src/features/transaction/presentation/screens/send_scanner_screen.dart';
@@ -49,6 +50,11 @@ class _QrScannerScreenState extends ConsumerState<QrScannerScreen> {
 
       switch (routeResult) {
         case QrisRoute(:final qris):
+          qaLog(
+            'qr_scan_route',
+            'qris',
+            meta: {'nmid': qris.nmid ?? '', 'isDynamic': qris.isDynamic},
+          );
           final nmid = qris.nmid;
           if (nmid == null || nmid.isEmpty) {
             _showErrorDialog(
@@ -60,8 +66,16 @@ class _QrScannerScreenState extends ConsumerState<QrScannerScreen> {
           }
 
           // Resolusi merchant via ezsign-core konsorsium (Phase 6.3 / D-4)
+          final resolveSw = Stopwatch()..start();
           final resolver = ref.read(merchantResolverServiceProvider);
           final resolved = await resolver.resolve(nmid: nmid);
+          resolveSw.stop();
+          qaLog(
+            'merchant_resolve',
+            'ok',
+            ms: resolveSw.elapsedMilliseconds,
+            meta: {'nmid': nmid, 'merchantId': resolved.merchantId},
+          );
 
           if (!mounted) return;
 
@@ -83,6 +97,7 @@ class _QrScannerScreenState extends ConsumerState<QrScannerScreen> {
           return;
 
         case WalletAddressRoute(:final address):
+          qaLog('qr_scan_route', 'wallet', meta: {'target': address});
           Navigator.push(
             context,
             MaterialPageRoute(
@@ -92,6 +107,7 @@ class _QrScannerScreenState extends ConsumerState<QrScannerScreen> {
           return;
 
         case NativeQryptaRoute(:final type):
+          qaLog('qr_scan_route', 'native_qrypta', meta: {'type': type});
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text('QR Native Qrypta terdeteksi: $type'),
@@ -101,6 +117,7 @@ class _QrScannerScreenState extends ConsumerState<QrScannerScreen> {
           return;
       }
     } on MerchantNotRegistered catch (e) {
+      qaLog('merchant_resolve', 'not_registered', meta: {'nmid': e.nmid});
       if (!mounted) return;
       _showErrorDialog(
         title: 'Merchant Belum Terdaftar',
@@ -108,12 +125,14 @@ class _QrScannerScreenState extends ConsumerState<QrScannerScreen> {
             '${e.message}\n\nStiker QRIS fisik terhubung ke rail Rupiah perbankan/PJP. Pembayaran on-chain IDRT hanya diproses untuk merchant mitra konsorsium Qrypta terakreditasi.',
       );
     } on ValidationFailure catch (e) {
+      qaLog('qr_scan_route', 'validation_failed', meta: {'failureType': e.runtimeType.toString()});
       if (!mounted) return;
       _showErrorDialog(
         title: 'QR Tidak Valid',
         message: e.message,
       );
     } on AppFailure catch (e) {
+      QaTelemetry.logError('qr_scan_route', e);
       if (!mounted) return;
       _showErrorDialog(
         title: 'Gagal Menghubungi Server',

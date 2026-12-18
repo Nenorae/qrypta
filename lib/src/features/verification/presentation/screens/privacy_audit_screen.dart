@@ -79,7 +79,18 @@ class _PrivacyAuditScreenState extends ConsumerState<PrivacyAuditScreen> {
         }
         return;
       }
-      final privateKey = await ref.read(getPrivateKeyUseCaseProvider)() ?? '0x0';
+      final privateKey = await ref.read(getPrivateKeyUseCaseProvider)();
+      if (privateKey == null || privateKey.trim().isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Private key dompet tidak ditemukan. Silakan impor atau pulihkan dompet Web3 Anda.'),
+              backgroundColor: Colors.redAccent,
+            ),
+          );
+        }
+        return;
+      }
       final actor = ref.read(actorRefProvider);
 
       await ref.read(verificationControllerProvider.notifier).revokeAccess(
