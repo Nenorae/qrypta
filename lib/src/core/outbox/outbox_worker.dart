@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'package:http/http.dart' as http;
 import 'package:qrypta/src/core/config/app_config.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'outbox_item.dart';
 import 'outbox_repository.dart';
 
@@ -15,19 +16,26 @@ class OutboxWorker {
   final http.Client _client;
   final String _baseUrl;
   final int maxAttempts;
+  final Future<void> Function(OutboxItem item, Map<String, dynamic>? responsePayload)? _onItemSynced;
   static const String _logTag = 'OutboxWorker';
 
   Timer? _periodicTimer;
   bool _isProcessing = false;
+  String? _lastSyncCallbackError;
+
+  bool get isPeriodicSyncActive => _periodicTimer != null;
+  String? get lastSyncCallbackError => _lastSyncCallbackError;
 
   OutboxWorker({
     required OutboxRepository repository,
     http.Client? client,
     String? baseUrl,
     this.maxAttempts = 5,
+    Future<void> Function(OutboxItem item, Map<String, dynamic>? responsePayload)? onItemSynced,
   })  : _repository = repository,
         _client = client ?? http.Client(),
-        _baseUrl = baseUrl ?? AppConfig.ezsignUrl;
+        _baseUrl = baseUrl ?? AppConfig.ezsignUrl,
+        _onItemSynced = onItemSynced;
 
   /// Memulai sinkronisasi periodik (default setiap 30 detik).
   void startPeriodicSync({Duration interval = const Duration(seconds: 30)}) {
@@ -47,14 +55,26 @@ class OutboxWorker {
     _isProcessing = true;
 
     int processedCount = 0;
+    int dueCount = 0;
+    final sw = Stopwatch()..start();
     try {
       final dueItems = await _repository.getPendingDueItems(now: now);
+      dueCount = dueItems.length;
       for (final item in dueItems) {
         final success = await _dispatchItem(item);
         if (success) processedCount++;
       }
     } finally {
       _isProcessing = false;
+      sw.stop();
+      if (dueCount > 0) {
+        qaLog(
+          'outbox_flush',
+          'done',
+          ms: sw.elapsedMilliseconds,
+          meta: {'dueCount': dueCount, 'processedCount': processedCount},
+        );
+      }
     }
 
     return processedCount;
@@ -102,7 +122,20 @@ class OutboxWorker {
           lastError: null,
         );
         await _repository.update(updated);
+        if (_onItemSynced != null) {
+          try {
+            await _onItemSynced(updated, decodedResponse);
+          } on Object catch (e) {
+            _lastSyncCallbackError = e.toString();
+            developer.log('Callback pasca-sinkronisasi outbox gagal: $e', name: _logTag);
+          }
+        }
         developer.log('Item outbox ${item.id} berhasil disinkronkan (${item.type})', name: _logTag);
+        qaLog(
+          'outbox_dispatch',
+          'synced',
+          meta: {'type': item.type, 'statusCode': statusCode, 'attempt': item.attempts + 1},
+        );
         return true;
       }
 
@@ -114,6 +147,11 @@ class OutboxWorker {
         );
         await _repository.update(updated);
         developer.log('Item outbox ${item.id} ditolak server permanen (HTTP $statusCode)', name: _logTag);
+        qaLog(
+          'outbox_dispatch',
+          'rejected',
+          meta: {'type': item.type, 'statusCode': statusCode},
+        );
         return false;
       }
 
@@ -146,6 +184,11 @@ class OutboxWorker {
     );
 
     await _repository.update(updated);
+    qaLog(
+      'outbox_dispatch',
+      isExceeded ? 'needs_attention' : 'retry',
+      meta: {'type': item.type, 'attempt': nextAttempts, 'maxAttempts': maxAttempts},
+    );
     developer.log(
       'Item outbox ${item.id} gagal dikirim (percobaan ke-$nextAttempts/$maxAttempts): $errorMsg',
       name: _logTag,

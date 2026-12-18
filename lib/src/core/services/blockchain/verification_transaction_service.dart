@@ -18,6 +18,8 @@ import 'package:qrypta/src/core/outbox/outbox_repository.dart';
 import 'package:qrypta/src/core/services/blockchain/audit_dispatcher_service.dart';
 import 'package:qrypta/src/core/services/blockchain/audit_storage_service.dart';
 import 'package:qrypta/src/core/services/blockchain/dynamic_qr_crypto_service.dart';
+import 'package:qrypta/src/core/services/blockchain/web3_eip712_signer.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'package:qrypta/src/core/utils/uuid_util.dart';
 import 'package:web3dart/crypto.dart';
 import 'package:web3dart/web3dart.dart';
@@ -88,6 +90,7 @@ class VerificationTransactionService {
     required bool isApproved,
     ActorRef? actor,
   }) async {
+    final consentSw = Stopwatch()..start();
     final cleanKey = DynamicQrCryptoService.cleanHexKey(privateKeyHex);
     final ethKey = EthPrivateKey.fromHex(cleanKey);
     final nowIso = DateTime.now().toUtc().toIso8601String();
@@ -114,7 +117,7 @@ class VerificationTransactionService {
 
     final btidHashHex = '0x${bytesToHex(keccak256(Uint8List.fromList(utf8.encode(btid))))}';
 
-    // 1. Build canonical payload for cryptographic signing (zero raw PII)
+    // 1. Build canonical payload for cryptographic digest reference (zero raw PII)
     final canonicalPayload = {
       'txRef': request.requestId,
       'btidHash': btidHashHex,
@@ -129,44 +132,60 @@ class VerificationTransactionService {
     final canonicalDigestBytes = keccak256(Uint8List.fromList(utf8.encode(canonicalJson)));
     final canonicalDigestHex = '0x${bytesToHex(canonicalDigestBytes)}';
 
-    // 2. Sign canonical payload using private key
-    final signatureBytes = ethKey.signPersonalMessageToUint8List(
-      Uint8List.fromList(utf8.encode(canonicalJson)),
-    );
-    final signatureHex = '0x${bytesToHex(signatureBytes)}';
-
     final auditRef = AuditDispatcherService.generateAuditRef();
     final idempotencyKey = UuidUtil.generateV4();
 
-    // 3. Dispatch to ezsign-core Fastify middleware
-    final middlewareEndpoint = Uri.parse('${BlockchainConfig.ezsignApiUrl}/verify-identity');
-    final middlewareBody = {
-      'uuid': btid,
-      'client_type': 'web3',
-      'signature': signatureHex,
-      'docType': 'BTID_CONSENT',
-      'metadata': {
-        'actor': resolvedActor.actorRef,
-        'actorWallet': resolvedActor.walletAddress,
-        'actorRef': resolvedActor.actorRef,
-        'org': request.merchantName,
-        'role': 'Tourist',
-        'action': isApproved ? 'Identity shared with merchant' : 'Identity sharing rejected',
-        'purpose': request.purposeTemplate,
-        'record': request.requestId,
-        'result': isApproved ? 'Approved' : 'Rejected',
-        'sharedAttributesCount': isApproved ? request.requestedFields.length : 0,
-        'attributeKeys': request.requestedFields,
-        'canonicalDigest': canonicalDigestHex,
-        'auditRef': auditRef,
-      },
-      'timestamp': nowEpoch,
+    final metadata = <String, dynamic>{
+      'actor': resolvedActor.actorRef,
+      'actorWallet': resolvedActor.walletAddress,
+      'actorRef': resolvedActor.actorRef,
+      'org': request.merchantName,
+      'role': 'Tourist',
+      'action': isApproved ? 'Identity shared with merchant' : 'Identity sharing rejected',
+      'purpose': request.purposeTemplate,
+      'record': request.requestId,
+      'result': isApproved ? 'Approved' : 'Rejected',
+      'sharedAttributesCount': isApproved ? request.requestedFields.length : 0,
+      'attributeKeys': request.requestedFields,
+      'canonicalDigest': canonicalDigestHex,
+      'auditRef': auditRef,
     };
 
+    // 2. Dispatch via EIP-712 Challenge-Sign ke ezsign-core Fastify middleware
+    final baseUrl = BlockchainConfig.ezsignApiUrl;
+    final middlewareEndpoint = Web3Eip712Signer.buildEndpointUri(baseUrl, '/verify-identity');
+
+    String signatureHex = '';
     String? serverCorrelationId;
     String? onChainTxHash;
 
     try {
+      final signedChallenge = await Web3Eip712Signer.requestAndSignChallenge(
+        httpClient: _httpClient,
+        ezsignBaseUrl: baseUrl,
+        privateKeyHex: privateKeyHex,
+        uuid: btid,
+        walletAddress: resolvedActor.walletAddress,
+        docType: 'BTID_CONSENT',
+        metadata: metadata,
+        timestamp: nowEpoch,
+      );
+      signatureHex = signedChallenge.signatureHex;
+
+      final middlewareBody = {
+        'uuid': btid,
+        'client_type': 'web3',
+        'walletAddress': signedChallenge.walletAddress,
+        'signature': signatureHex,
+        'challengeId': signedChallenge.challengeId,
+        'nonce': signedChallenge.nonce,
+        'expiryTimestamp': signedChallenge.expiryTimestamp,
+        'dataHash': signedChallenge.dataHash,
+        'docType': 'BTID_CONSENT',
+        'metadata': metadata,
+        'timestamp': nowEpoch,
+      };
+
       final response = await _httpClient.post(
         middlewareEndpoint,
         headers: {
@@ -174,7 +193,7 @@ class VerificationTransactionService {
           'Idempotency-Key': idempotencyKey,
         },
         body: jsonEncode(middlewareBody),
-      ).timeout(const Duration(seconds: 5));
+      ).timeout(const Duration(seconds: 6));
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
         try {
@@ -207,13 +226,33 @@ class VerificationTransactionService {
         developer.log('Fastify middleware unreachable ($middlewareEndpoint): $failure', name: _serviceName);
         throw failure;
       } else {
-        // Penolakan (Rejected) dijadwalkan via outbox
+        // Penolakan (Rejected) ditandatangani dengan EIP-191 dan dijadwalkan via outbox
+        final offlineMsg = jsonEncode({
+          'uuid': btid,
+          'walletAddress': resolvedActor.walletAddress.toLowerCase(),
+          'docType': 'BTID_CONSENT',
+          'timestamp': nowEpoch,
+          'metadata': metadata,
+          'canonicalDigest': canonicalDigestHex,
+        });
+        signatureHex = Web3Eip712Signer.signEip191Message(
+          privateKeyHex: privateKeyHex,
+          message: offlineMsg,
+        );
         await _outboxRepository.enqueue(
           OutboxItem(
             id: idempotencyKey,
             type: 'audit_consent',
-            endpoint: '/verify-identity',
-            payload: middlewareBody,
+            endpoint: '/web3/verify-eip191',
+            payload: {
+              'uuid': btid,
+              'walletAddress': resolvedActor.walletAddress,
+              'signature': signatureHex,
+              'canonicalMessage': offlineMsg,
+              'docType': 'BTID_CONSENT',
+              'metadata': metadata,
+              'timestamp': nowEpoch,
+            },
             nextAttemptAt: DateTime.now().add(const Duration(seconds: 5)),
             createdAt: DateTime.now(),
           ),
@@ -237,6 +276,13 @@ class VerificationTransactionService {
           actorRef: resolvedActor.actorRef,
         );
         await saveAuditTransaction(rejectedAudit);
+        consentSw.stop();
+        qaLog(
+          'consent_submit',
+          'outbox_queued',
+          ms: consentSw.elapsedMilliseconds,
+          meta: {'outcome': 'REJECTED', 'syncStatus': 'pending_sync'},
+        );
         return rejectedAudit;
       }
     }
@@ -261,6 +307,17 @@ class VerificationTransactionService {
     );
 
     await saveAuditTransaction(auditModel);
+    consentSw.stop();
+    qaLog(
+      'consent_submit',
+      'ok',
+      ms: consentSw.elapsedMilliseconds,
+      meta: {
+        'outcome': isApproved ? 'APPROVED' : 'REJECTED',
+        'syncStatus': 'synced',
+        if (onChainTxHash != null) 'txHash': onChainTxHash,
+      },
+    );
     return auditModel;
   }
 
@@ -274,6 +331,7 @@ class VerificationTransactionService {
     String? merchantName,
     ActorRef? actor,
   }) async {
+    final revokeSw = Stopwatch()..start();
     final cleanKey = DynamicQrCryptoService.cleanHexKey(privateKeyHex);
     final ethKey = EthPrivateKey.fromHex(cleanKey);
     final nowIso = DateTime.now().toUtc().toIso8601String();
@@ -297,41 +355,57 @@ class VerificationTransactionService {
       'timestamp': nowIso,
     };
 
-    final payloadJson = jsonEncode(revokePayload);
-    final signatureBytes = ethKey.signPersonalMessageToUint8List(
-      Uint8List.fromList(utf8.encode(payloadJson)),
-    );
-    final signatureHex = '0x${bytesToHex(signatureBytes)}';
-
     final auditRef = AuditDispatcherService.generateAuditRef();
     final idempotencyKey = UuidUtil.generateV4();
 
-    final middlewareEndpoint = Uri.parse('${BlockchainConfig.ezsignApiUrl}/verify-identity');
-    final middlewareBody = {
-      'uuid': btid,
-      'client_type': 'web3',
-      'signature': signatureHex,
-      'docType': 'BTID_REVOKE',
-      'metadata': {
-        'actor': resolvedActor.actorRef,
-        'actorWallet': resolvedActor.walletAddress,
-        'actorRef': resolvedActor.actorRef,
-        'org': merchantName ?? merchantId,
-        'role': 'Tourist',
-        'action': 'Merchant access revoked',
-        'purpose': 'Revoke future access',
-        'record': txRef,
-        'result': 'Revoked',
-        'auditRef': auditRef,
-      },
-      'timestamp': nowEpoch,
+    final metadata = <String, dynamic>{
+      'actor': resolvedActor.actorRef,
+      'actorWallet': resolvedActor.walletAddress,
+      'actorRef': resolvedActor.actorRef,
+      'org': merchantName ?? merchantId,
+      'role': 'Tourist',
+      'action': 'Merchant access revoked',
+      'purpose': 'Revoke future access',
+      'record': txRef,
+      'result': 'Revoked',
+      'auditRef': auditRef,
     };
+
+    final baseUrl = BlockchainConfig.ezsignApiUrl;
+    final middlewareEndpoint = Web3Eip712Signer.buildEndpointUri(baseUrl, '/verify-identity');
 
     String syncStatus = 'synced';
     String? serverCorrelationId;
     String? lastError;
+    String signatureHex = '';
 
     try {
+      final signedChallenge = await Web3Eip712Signer.requestAndSignChallenge(
+        httpClient: _httpClient,
+        ezsignBaseUrl: baseUrl,
+        privateKeyHex: privateKeyHex,
+        uuid: btid,
+        walletAddress: resolvedActor.walletAddress,
+        docType: 'BTID_REVOKE',
+        metadata: metadata,
+        timestamp: nowEpoch,
+      );
+      signatureHex = signedChallenge.signatureHex;
+
+      final middlewareBody = {
+        'uuid': btid,
+        'client_type': 'web3',
+        'walletAddress': signedChallenge.walletAddress,
+        'signature': signatureHex,
+        'challengeId': signedChallenge.challengeId,
+        'nonce': signedChallenge.nonce,
+        'expiryTimestamp': signedChallenge.expiryTimestamp,
+        'dataHash': signedChallenge.dataHash,
+        'docType': 'BTID_REVOKE',
+        'metadata': metadata,
+        'timestamp': nowEpoch,
+      };
+
       final response = await _httpClient.post(
         middlewareEndpoint,
         headers: {
@@ -339,7 +413,7 @@ class VerificationTransactionService {
           'Idempotency-Key': idempotencyKey,
         },
         body: jsonEncode(middlewareBody),
-      ).timeout(const Duration(seconds: 5));
+      ).timeout(const Duration(seconds: 6));
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
         try {
@@ -359,16 +433,44 @@ class VerificationTransactionService {
         );
       }
     } on Object catch (e) {
-      developer.log('Pencabutan akses server gagal, dialihkan ke outbox: $e', name: _serviceName);
+      if (e is ServerRejected && (e.status == 400 || e.status == 401 || e.status == 403 || e.status == 422)) {
+        rethrow;
+      }
+      if (e is ValidationFailure) {
+        rethrow;
+      }
+
+      developer.log('Pencabutan akses server gagal, dialihkan ke outbox EIP-191: $e', name: _serviceName);
       syncStatus = 'pending_sync';
       lastError = 'Pencabutan belum terkirim ke server. Merchant mungkin masih memiliki akses.';
+
+      final offlineMsg = jsonEncode({
+        'uuid': btid,
+        'walletAddress': resolvedActor.walletAddress.toLowerCase(),
+        'docType': 'BTID_REVOKE',
+        'timestamp': nowEpoch,
+        'metadata': metadata,
+        'revokePayload': revokePayload,
+      });
+      signatureHex = Web3Eip712Signer.signEip191Message(
+        privateKeyHex: privateKeyHex,
+        message: offlineMsg,
+      );
 
       await _outboxRepository.enqueue(
         OutboxItem(
           id: idempotencyKey,
           type: 'audit_revocation',
-          endpoint: '/verify-identity',
-          payload: middlewareBody,
+          endpoint: '/web3/verify-eip191',
+          payload: {
+            'uuid': btid,
+            'walletAddress': resolvedActor.walletAddress,
+            'signature': signatureHex,
+            'canonicalMessage': offlineMsg,
+            'docType': 'BTID_REVOKE',
+            'metadata': metadata,
+            'timestamp': nowEpoch,
+          },
           nextAttemptAt: DateTime.now().add(const Duration(seconds: 5)),
           createdAt: DateTime.now(),
         ),
@@ -395,6 +497,13 @@ class VerificationTransactionService {
     );
 
     await saveAuditTransaction(auditModel);
+    revokeSw.stop();
+    qaLog(
+      'revoke_submit',
+      syncStatus == 'synced' ? 'ok' : 'outbox_queued',
+      ms: revokeSw.elapsedMilliseconds,
+      meta: {'syncStatus': syncStatus, 'merchantId': merchantId},
+    );
     return auditModel;
   }
 
@@ -405,6 +514,7 @@ class VerificationTransactionService {
     required String btid,
     required String amountFormatted,
     required String walletAddress,
+    required String privateKeyHex,
     ActorRef? actor,
   }) =>
       _auditDispatcher.recordLevyPaymentAudit(
@@ -413,6 +523,7 @@ class VerificationTransactionService {
         btid: btid,
         amountFormatted: amountFormatted,
         walletAddress: walletAddress,
+        privateKeyHex: privateKeyHex,
         actor: actor,
       );
 
@@ -424,6 +535,7 @@ class VerificationTransactionService {
     required String merchantId,
     required String amountFormatted,
     required String walletAddress,
+    required String privateKeyHex,
     String? itemDescription,
     ActorRef? actor,
   }) =>
@@ -434,6 +546,7 @@ class VerificationTransactionService {
         merchantId: merchantId,
         amountFormatted: amountFormatted,
         walletAddress: walletAddress,
+        privateKeyHex: privateKeyHex,
         itemDescription: itemDescription,
         actor: actor,
       );
@@ -443,11 +556,13 @@ class VerificationTransactionService {
     required String btid,
     required String fullName,
     required String walletAddress,
+    required String privateKeyHex,
   }) =>
       _auditDispatcher.recordCredentialIssuedAudit(
         btid: btid,
         fullName: fullName,
         walletAddress: walletAddress,
+        privateKeyHex: privateKeyHex,
       );
 
   /// Persists an audit entry to local Hive storage and in-memory cache.

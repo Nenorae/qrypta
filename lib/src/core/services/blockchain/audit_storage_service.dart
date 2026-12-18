@@ -65,4 +65,47 @@ class AuditStorageService {
     results.sort((a, b) => b.timestamp.compareTo(a.timestamp));
     return results;
   }
+
+  /// Mencari entri audit lokal berdasarkan [txRef].
+  Future<AuditTransactionModel?> findAuditByTxRef(String txRef) async {
+    final all = await getAuditTransactions();
+    for (final item in all) {
+      if (item.txRef == txRef) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  /// Memperbarui status sinkronisasi audit dari `pending_sync` ke `synced` setelah
+  /// [OutboxWorker] memperoleh respons konfirmasi dari server.
+  Future<AuditTransactionModel?> markAuditSyncedByOutbox({
+    String? auditRef,
+    String? txRef,
+    String? serverId,
+    String? anchorTxHash,
+  }) async {
+    final all = await getAuditTransactions();
+    AuditTransactionModel? target;
+    for (final item in all) {
+      if (auditRef != null && auditRef.isNotEmpty && item.auditRef == auditRef) {
+        target = item;
+        break;
+      }
+      if (txRef != null && txRef.isNotEmpty && item.txRef == txRef) {
+        target = item;
+        break;
+      }
+    }
+    if (target == null) return null;
+
+    final updated = target.copyWith(
+      syncStatus: 'synced',
+      serverId: serverId ?? target.serverId,
+      anchorTxHash: anchorTxHash ?? target.anchorTxHash,
+      clearLastError: true,
+    );
+    await saveAuditTransaction(updated);
+    return updated;
+  }
 }

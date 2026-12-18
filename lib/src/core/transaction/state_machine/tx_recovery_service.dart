@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:developer' as developer;
 import 'package:web3dart/web3dart.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 import 'tx_intent.dart';
 import 'tx_intent_repository.dart';
 import 'tx_state.dart';
@@ -23,9 +24,13 @@ class TxRecoveryService {
         _web3Client = web3Client;
 
   /// Memproses semua intent berstatus broadcasting atau pending saat aplikasi dibuka ulang.
-  Future<List<TxIntent>> recoverUnresolvedIntents({int timeoutSeconds = 120}) async {
+  Future<List<TxIntent>> recoverUnresolvedIntents({
+    int timeoutSeconds = 120,
+    Duration rpcTimeout = const Duration(seconds: 4),
+  }) async {
     final unresolved = await _repository.getUnresolvedIntents();
     final List<TxIntent> recovered = [];
+    int confirmedCount = 0;
 
     for (final intent in unresolved) {
       final machine = TxStateMachine(repository: _repository, initialIntent: intent);
@@ -50,9 +55,10 @@ class TxRecoveryService {
       }
 
       try {
-        final receipt = await _web3Client.getTransactionReceipt(txHash);
+        final receipt = await _web3Client.getTransactionReceipt(txHash).timeout(rpcTimeout);
         if (receipt != null) {
           if (receipt.status == true) {
+            confirmedCount++;
             final updated = await machine.transitionTo(
               TxState.confirmed,
               blockNumber: BigInt.from(receipt.blockNumber.blockNum),
@@ -84,6 +90,18 @@ class TxRecoveryService {
       }
     }
 
+    if (unresolved.isNotEmpty) {
+      qaLog(
+        'tx_recovery',
+        'done',
+        meta: {
+          'unresolvedCount': unresolved.length,
+          'recoveredCount': recovered.length,
+          'confirmedCount': confirmedCount,
+        },
+      );
+    }
+
     return recovered;
   }
 
@@ -103,15 +121,22 @@ class TxRecoveryService {
     final stopwatch = Stopwatch()..start();
 
     Timer? timer;
-    timer = Timer.periodic(pollInterval, (t) async {
+
+    Future<void> pollOnce(Timer? activeTimer) async {
       if (completer.isCompleted) {
-        t.cancel();
+        activeTimer?.cancel();
         return;
       }
 
       if (stopwatch.elapsed >= timeout) {
-        t.cancel();
+        activeTimer?.cancel();
         if (!completer.isCompleted) {
+          qaLog(
+            'tx_poll_receipt',
+            'timeout',
+            ms: stopwatch.elapsedMilliseconds,
+            meta: {'txHash': txHash},
+          );
           completer.completeError(
             TxPendingTimeout('Batas waktu polling receipt 120 detik terlampaui.', txHash),
           );
@@ -122,11 +147,26 @@ class TxRecoveryService {
       try {
         final receipt = await client.getTransactionReceipt(txHash);
         if (receipt != null) {
-          t.cancel();
+          activeTimer?.cancel();
           if (!completer.isCompleted) {
             if (receipt.status == true) {
+              qaLog(
+                'tx_poll_receipt',
+                'ok',
+                ms: stopwatch.elapsedMilliseconds,
+                meta: {
+                  'txHash': txHash,
+                  'blockNumber': receipt.blockNumber.blockNum,
+                },
+              );
               completer.complete(receipt);
             } else {
+              qaLog(
+                'tx_poll_receipt',
+                'reverted',
+                ms: stopwatch.elapsedMilliseconds,
+                meta: {'txHash': txHash},
+              );
               completer.completeError(
                 TxReverted('Transaksi dieksekusi tetapi di-revert oleh smart contract.', txHash),
               );
@@ -137,7 +177,11 @@ class TxRecoveryService {
         // Log kegagalan transient saat polling tanpa mematikan loop
         developer.log('Polling receipt error transient ($txHash): $e', name: _logTag);
       }
-    });
+    }
+
+    timer = Timer.periodic(pollInterval, (t) => pollOnce(t));
+    // Jalankan pemeriksaan pertama segera tanpa menunggu 1 interval penuh
+    unawaited(pollOnce(timer));
 
     return completer.future;
   }

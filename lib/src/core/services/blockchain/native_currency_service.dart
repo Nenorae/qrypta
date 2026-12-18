@@ -2,14 +2,22 @@
 
 import 'dart:developer' as developer;
 import 'package:qrypta/src/core/config/blockchain_config.dart'; // Sesuaikan path
+import 'package:qrypta/src/core/services/blockchain/wallet_nonce_manager.dart';
 import 'package:web3dart/web3dart.dart';
 
 /// Mengelola interaksi dengan mata uang native blockchain (mis. ETH).
 class NativeCurrencyService {
   final Web3Client _client;
+  final WalletNonceManager _nonceManager;
+  final int? _chainIdOverride;
   final String _serviceName = 'NativeCurrencyService';
 
-  NativeCurrencyService(this._client);
+  NativeCurrencyService(
+    this._client, {
+    WalletNonceManager? nonceManager,
+    int? chainId,
+  })  : _nonceManager = nonceManager ?? WalletNonceManager(),
+        _chainIdOverride = chainId;
 
   Future<EtherAmount> getBalance(EthereumAddress address) async {
     developer.log(
@@ -40,10 +48,17 @@ class NativeCurrencyService {
     );
     try {
       final credentials = EthPrivateKey.fromHex(privateKey);
-      final txHash = await _client.sendTransaction(
-        credentials,
-        Transaction(to: receiver, value: amount),
-        chainId: BlockchainConfig.chainId,
+      final resolvedChainId = _chainIdOverride ?? BlockchainConfig.chainId;
+      final txHash = await _nonceManager.runWithNonce(
+        client: _client,
+        sender: credentials.address,
+        action: (nonce) {
+          return _client.sendTransaction(
+            credentials,
+            Transaction(to: receiver, value: amount, nonce: nonce),
+            chainId: resolvedChainId,
+          );
+        },
       );
       return txHash;
     } catch (e, s) {

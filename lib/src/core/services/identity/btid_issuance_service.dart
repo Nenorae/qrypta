@@ -11,6 +11,7 @@ import 'package:qrypta/src/core/data/models/immigration_data.dart';
 import 'package:qrypta/src/core/error/app_failure.dart';
 import 'package:qrypta/src/core/error/network_exception_adapter.dart';
 import 'package:qrypta/src/core/utils/mrz_parser.dart';
+import 'package:qrypta/src/core/utils/qa_telemetry.dart';
 
 /// Layanan penerbitan kredensial Bali Tourist ID otoritatif dari server (Phase 5B.1 & 5B.3).
 ///
@@ -62,6 +63,7 @@ class BtidIssuanceService {
     required String passportHash,
   }) async {
     final endpoint = _buildUri('/immigration/evoa', queryParams: {'passportHash': passportHash});
+    final sw = Stopwatch()..start();
 
     try {
       final response = await _httpClient.get(
@@ -73,6 +75,13 @@ class BtidIssuanceService {
         final decoded = jsonDecode(response.body);
         final data = decoded is Map<String, dynamic> ? (decoded['data'] ?? decoded) : null;
         if (data is Map<String, dynamic>) {
+          sw.stop();
+          qaLog(
+            'btid_immigration_lookup',
+            'ok',
+            ms: sw.elapsedMilliseconds,
+            meta: {'source': 'immigration_authority'},
+          );
           return ImmigrationData(
             visaType: data['visaType']?.toString() ?? 'Visit Visa',
             stayExpiry: data['stayExpiry']?.toString(),
@@ -88,6 +97,12 @@ class BtidIssuanceService {
       _lastLookupError = e.toString();
     }
 
+    sw.stop();
+    qaLog(
+      'btid_immigration_lookup',
+      'fallback_self_declared',
+      ms: sw.elapsedMilliseconds,
+    );
     return const ImmigrationData(
       visaType: 'Visit Visa (Self-declared)',
       stayExpiry: null,
@@ -176,6 +191,7 @@ class BtidIssuanceService {
       },
     };
 
+    final issueSw = Stopwatch()..start();
     http.Response response;
     try {
       response = await _httpClient.post(
@@ -187,11 +203,20 @@ class BtidIssuanceService {
         body: jsonEncode(requestPayload),
       ).timeout(const Duration(seconds: 10));
     } on Object catch (e) {
+      issueSw.stop();
+      QaTelemetry.logError('btid_issue', e);
       developer.log('Koneksi server gagal saat penerbitan BTID: $e', name: _serviceName);
       throw NetworkExceptionAdapter.fromException(e);
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      issueSw.stop();
+      qaLog(
+        'btid_issue',
+        'rejected',
+        ms: issueSw.elapsedMilliseconds,
+        meta: {'statusCode': response.statusCode},
+      );
       throw NetworkExceptionAdapter.fromHttpResponse(response.statusCode, response.body);
     }
 
@@ -226,6 +251,17 @@ class BtidIssuanceService {
         DateFormat('yyyy-MM-dd').format(now.add(const Duration(days: 30)));
 
     final anchorTxHash = data['anchorTxHash']?.toString();
+    issueSw.stop();
+    qaLog(
+      'btid_issue',
+      'ok',
+      ms: issueSw.elapsedMilliseconds,
+      meta: {
+        'btid': serverBtidNumber,
+        'wallet': cleanWallet,
+        'livenessMode': effectiveLivenessMode,
+      },
+    );
 
     return BtidCredentialModel(
       btidNumber: serverBtidNumber,

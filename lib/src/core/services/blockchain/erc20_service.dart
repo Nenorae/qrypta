@@ -1,13 +1,21 @@
 import 'dart:developer' as developer;
 import 'package:qrypta/src/core/config/blockchain_config.dart';
+import 'package:qrypta/src/core/services/blockchain/wallet_nonce_manager.dart';
 import 'package:web3dart/web3dart.dart';
 
 /// Layanan untuk mengelola interaksi dengan kontrak token standar ERC-20.
 class Erc20Service {
   final Web3Client _client;
+  final WalletNonceManager _nonceManager;
+  final int? _chainIdOverride;
   final String _serviceName = 'Erc20Service';
 
-  Erc20Service(this._client);
+  Erc20Service(
+    this._client, {
+    WalletNonceManager? nonceManager,
+    int? chainId,
+  })  : _nonceManager = nonceManager ?? WalletNonceManager(),
+        _chainIdOverride = chainId;
 
   /// Mengembalikan instance kontrak ERC-20 berdasarkan alamat kontrak dengan ABI JSON murni.
   DeployedContract _getErc20Contract(String contractHex) {
@@ -164,21 +172,28 @@ class Erc20Service {
       developer.log('Parsing Recipient Address...', name: _serviceName);
       final recipientAddress = EthereumAddress.fromHex(recipientHex);
 
-      developer.log('Building Transaction...', name: _serviceName);
-      final transaction = Transaction.callContract(
-        contract: contract,
-        function: transferFunction,
-        parameters: [recipientAddress, amount],
-      );
-
-      developer.log(
-        'EXECUTING RPC CALL: eth_sendRawTransaction',
-        name: _serviceName,
-      );
-      final txHash = await _client.sendTransaction(
-        credentials,
-        transaction,
-        chainId: BlockchainConfig.chainId,
+      developer.log('Building & Dispatching Serialized Transaction...', name: _serviceName);
+      final resolvedChainId = _chainIdOverride ?? BlockchainConfig.chainId;
+      final txHash = await _nonceManager.runWithNonce(
+        client: _client,
+        sender: credentials.address,
+        action: (nonce) {
+          final transaction = Transaction.callContract(
+            contract: contract,
+            function: transferFunction,
+            parameters: [recipientAddress, amount],
+            nonce: nonce,
+          );
+          developer.log(
+            'EXECUTING RPC CALL: eth_sendRawTransaction (nonce=$nonce)',
+            name: _serviceName,
+          );
+          return _client.sendTransaction(
+            credentials,
+            transaction,
+            chainId: resolvedChainId,
+          );
+        },
       );
 
       developer.log('TRANSACTION SUCCESS. Hash: $txHash', name: _serviceName);
@@ -283,7 +298,7 @@ class Erc20Service {
         name: _serviceName,
       );
       return true;
-    } catch (e) {
+    } on Object catch (e) {
       developer.log(
         '========== VALIDATION FAILED ==========',
         name: _serviceName,
