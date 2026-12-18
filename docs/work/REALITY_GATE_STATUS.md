@@ -1,6 +1,6 @@
 # REALITY GATE — STATUS GO/NO-GO RILIS
-**Sesuai:** `RENCANA_KERJA_ELIMINASI_FALLBACK_PALSU.md` §7 & `RENCANA_KERJA_VERIFIKASI_CHIP_PASPOR_DG2.md` §6  
-**Tanggal evaluasi:** 3 Desember 2026 (Evaluasi ulang pasca DG2 Fase 1–6)  
+**Sesuai:** `RENCANA_KERJA_ELIMINASI_FALLBACK_PALSU.md` §7, `RENCANA_KERJA_VERIFIKASI_CHIP_PASPOR_DG2.md` §6, & `RENCANA_PERUBAHAN_ANDROID_QRYPTA_FASE_3.md`  
+**Tanggal evaluasi:** 16 Desember 2026 (Evaluasi ulang pasca Fase 0 `K-W3` & Fase 3 `P0–P2` Android Hardening + APK Rilis Produksi)  
 **Evaluator:** Automated CI/L1 suite + Honest Hardware Gate Audit  
 
 ---
@@ -9,12 +9,12 @@
 
 | # | Kriteria | Status | Bukti / Catatan |
 | :-- | :------- | :----- | :-------------- |
-| 1 | `reality_guard.sh` hijau; tidak ada literal palsu; tidak ada catch penelan error (R1-R3) | ✅ LULUS | 13/13 aturan lolos. Output: `🎉 [REALITY GUARD HIJAU]` (diverifikasi ulang 3 Des 2026) |
-| 2 | APK rilis tidak memuat `.env`/loopback; `ConfigValidator` menolak konfigurasi tidak sah (R5) | ✅ LULUS | `.env` dihapus total dari Git history & assets APK, `flutter_dotenv` dibuang, ConfigValidator aktif, `check_apk_release.sh` Check 1–6 lulus |
-| 3 | Seluruh F-01..F-24 & Rencana DG2 Fase 1–6 selesai di `PROGRESS.md` dengan bukti terlampir | ✅ LULUS | 24/24 temuan baseline (F-01 s/d F-24) selesai; DG2 Fase 1–5 & Fase 6 (L0/L1/APK) tuntas (`290/290` test lulus) |
-| 4 | L2 integrasi dan L3 chaos hijau pada nightly | ⏭️ PENDING | Memerlukan staging stack aktif; test L2/L3 di CI belum terkoneksi nightly cron. Infrastruktur siap (docker-compose.staging.yml). |
-| 5 | Lembar L4 (`E1-E18d`, termasuk uji e-Paspor RI & `DG2`/`PACE-GM`) lulus pada ≥ 2 perangkat fisik | ⏭️ PENDING HARDWARE | `docs/work/L4_E2E_TEST_SHEET.md` v1.1 siap (`E18`–`E18d`). Memerlukan: 2 HP Android ber-NFC fisik, staging stack aktif, ≥ 2 e-Paspor RI fisik. Environment saat ini: server headless Linux. |
-| 6 | Setiap "sukses" di UI diverifikasi oracle independen (`verify_tx.sh` & `check_apk_release.sh`) | ⏭️ PENDING HARDWARE (`verify_tx.sh`) / ✅ LULUS (`check_apk_release.sh`) | `tools/check_apk_release.sh` telah diperbarui (Check 3 NFC + Check 6 PEM private key) dan lulus pada APK rilis staging; `tools/verify_tx.sh` menunggu uji L4 staging aktif. |
+| 1 | `reality_guard.sh` hijau; tidak ada literal palsu; tidak ada catch penelan error (R1-R3) | ✅ LULUS | 13/13 aturan lolos. Output: `🎉 [REALITY GUARD HIJAU]` (diverifikasi ulang 16 Des 2026) |
+| 2 | APK rilis tidak memuat `.env`/loopback; `ConfigValidator` menolak konfigurasi tidak sah (R5) | ✅ LULUS | `.env` tidak ada di assets APK, `ConfigValidator` aktif, `check_apk_release.sh` Check 1–7 lulus pada APK rilis `env/prod.json` (`https://*.nenorae.my.id`), `network_security_config.xml` blokir cleartext & cert user |
+| 3 | Seluruh F-01..F-24, DG2 Fase 1–6, Fase 0 `K-W3`, & Persiapan Android Fase 3 (`P0–P2`) selesai di `PROGRESS.md` | ✅ LULUS | 24/24 temuan baseline + DG2 Fase 1–6 + Fase 0 `K-W3` + Fase 3 `P0–P2` tuntas (`305/305` unit/widget test lulus) |
+| 4 | L2 integrasi dan L3 chaos hijau pada nightly | ⚠️ INFRA AKTIF · NIGHTLY PENDING | Layanan live (`*.nenorae.my.id`) aktif & seeded (`tools/seed_staging.sh`); suite eksternal `ezsign-core` (`69/69`) sudah lulus, menunggu koneksi nightly cron |
+| 5 | Lembar L4 (`E1-E24`, termasuk uji e-Paspor RI, `DG2`/`PACE-GM`, startup recovery, nonce/outbox, & oracle Web3) lulus pada ≥ 2 perangkat fisik | ⏭️ PENDING HARDWARE | `docs/work/L4_E2E_TEST_SHEET.md` v2.0 siap (`E1`–`E24`). Memerlukan: 2 HP Android ber-NFC fisik, ≥ 2 e-Paspor RI fisik (dengan Choice B non-FCM di `E16` & drop-in CSCA opsional di `E18`). Environment saat ini: server Linux headless. |
+| 6 | Setiap "sukses" di UI diverifikasi oracle independen (`verify_tx.sh`, `verify_web3_signature.js`, & `check_apk_release.sh`) | ✅ LULUS (Oracle & APK) / ⏭️ PENDING L4 UI | `tools/check_apk_release.sh` Check 1–7 lulus pada APK rilis produksi `111.3MB`; `tools/verify_web3_signature.js` (9/9 cek EIP-712) & `tools/verify_tx.sh` terbukti lulus terhadap transaksi live Besu |
 | 7 | Skenario "server mati" tidak menghasilkan satu pun status Paid/Approved/Revoked/BTID palsu | ✅ LULUS (L1) | Diverifikasi pada level unit test: seluruh crash path menghasilkan AppFailure, bukan status sukses. L3/L4 chaos memerlukan staging. |
 | 8 | Lencana liveness "SIMULASI" terlihat dan tercatat sebagai `SIMULATED` | ✅ LULUS | Phase 9 widget test lulus; model coercion anti-fake-pass aktif. |
 | 9 | Dokumentasi diperbarui jujur (§6.8); tidak ada klaim fitur belum ada | ✅ LULUS | PROGRESS.md, 10 laporan fase, lembar L4 disiapkan. |
@@ -34,9 +34,9 @@
 
 | Aspek | Status |
 | :--- | :--- |
-| **Kesiapan Kode** | ✅ GO — Seluruh temuan & DG2 Fase 1–6 (L0/L1) tuntas, 290/290 test lulus, reality guard 13/13 hijau |
-| **Kesiapan Infrastruktur** | ⚠️ CONDITIONAL — docker-compose.staging.yml siap, seed script siap, belum di-deploy aktif |
-| **Kesiapan Hardware Testing** | ⏭️ PENDING — Memerlukan 2 HP Android fisik ber-NFC, ≥ 2 e-Paspor RI fisik, staging stack aktif |
-| **Kesiapan Rilis Prod** | ❌ NO-GO — L4 hardware test (`E1-E18d`) dan L2/L3 nightly belum dijalankan terhadap staging & e-Paspor nyata |
+| **Kesiapan Kode** | ✅ GO — Seluruh temuan, DG2 Fase 1–6, Fase 0 `K-W3`, & Fase 3 `P0–P2` tuntas (`305/305` test lulus, reality guard `13/13` hijau, `check_apk_release.sh` `7/7` lulus) |
+| **Kesiapan Infrastruktur** | ✅ READY — Stack `ezsign-core` (6 Besu QBFT, Vault, PostgreSQL, RabbitMQ, Redis, Fastify, TX-Worker), QrypScan, Cloudflare `*.nenorae.my.id`, & merchant/IDRT seed (`tools/seed_staging.sh`) aktif & terverifikasi |
+| **Kesiapan Hardware Testing** | ⏭️ PENDING — Memerlukan ≥ 2 HP Android fisik ber-NFC + ≥ 2 e-Paspor RI fisik untuk mengeksekusi lembar uji `L4` (`E1–E24`) |
+| **Kesiapan Rilis Prod** | ❌ NO-GO (Menunggu Uji Fisik L4) — APK rilis produksi `app-release.apk` (`env/prod.json`) telah built & lolos verifikasi statis/oracle; rilis publik penuh menunggu eksekusi uji perangkat fisik `E1–E24` (`L4_E2E_TEST_SHEET.md` v2.0) & peningkatan modul liveness dari `simulated` bila dipersyaratkan produksi final |
 
-**Rekomendasi:** Kode & APK rilis staging siap diuji pada perangkat NFC fisik. Produksi **NO-GO** sampai lembar L4 (`E1-E18d`) lulus pada ≥ 2 perangkat fisik dan ≥ 2 e-Paspor RI fisik.
+**Rekomendasi:** APK rilis stage produksi (`build/app/outputs/flutter-apk/app-release.apk`, built dengan `--dart-define-from-file=env/prod.json`) siap dipasang dan diuji langsung di perangkat Android fisik ber-NFC (`E1`–`E24`). Status **NO-GO** untuk distribusi publik penuh tetap dipertahankan sampai lembar `L4` (`E1`–`E24`) lulus pada perangkat dan e-Paspor RI fisik.
